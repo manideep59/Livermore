@@ -1,11 +1,11 @@
-
-import type { StockId } from '../market/candles';
+import type { StockId } from '../market/candles'
 import type {
   Order,
   OrderSide,
   OrderType,
   TradeFill,
-} from './orders';
+  PriceSnapshot,
+} from './orders'
 import {
   getAvailableCash,
   reserveCash,
@@ -13,54 +13,68 @@ import {
   spendReservedCash,
   creditCash,
   type Wallet,
-} from './wallet';
+} from './wallet'
 import {
   applyTradeFill,
   type Portfolio,
-} from './portfolio';
+} from './portfolio'
+import {
+  addAutomationRule,
+  cancelAutomationRule,
+  processAutomationRules,
+  type AutomationRule,
+  type AutomationTrigger,
+} from './automation'
 
 export interface ExecutionRequest {
-  stockId: StockId;
-  side: OrderSide;
-  type: OrderType;
-  quantity: number;
-  limitPricePaise?: number;
+  stockId: StockId
+  side: OrderSide
+  type: OrderType
+  quantity: number
+  limitPricePaise?: number
 }
 
 export interface ExecutionQuote {
-  stockId: StockId;
-  pricePaise: number;
-  maxBuyPricePaise?: number;
+  stockId: StockId
+  pricePaise: number
+  maxBuyPricePaise?: number
 }
 
 export interface TradingAccount {
-  wallet: Wallet;
-  portfolio: Portfolio;
-  orders: Order[];
-  reservedCashByOrder: Record<string, number>;
-  reservedSharesByOrder: Record<string, number>;
-  ledger: TradeFill[];
-  settledOrderIds: string[];
+  wallet: Wallet
+  portfolio: Portfolio
+  orders: Order[]
+  reservedCashByOrder: Record<string, number>
+  reservedSharesByOrder: Record<string, number>
+  automationRules: AutomationRule[]
+  reservedSharesByAutomationRule: Record<string, number>
+  ledger: TradeFill[]
+  settledOrderIds: string[]
 }
 
 export interface ExecutionResult {
-  account: TradingAccount;
-  fills: TradeFill[];
-  rejectedOrderIds: string[];
+  account: TradingAccount
+  fills: TradeFill[]
+  rejectedOrderIds: string[]
+}
+
+export interface AutomationExecutionResult {
+  account: TradingAccount
+  triggers: AutomationTrigger[]
 }
 
 function keyOf(stockId: StockId): string {
-  return String(stockId);
+  return String(stockId)
 }
 
 function assertPositiveInteger(value: number, name: string): void {
   if (!Number.isSafeInteger(value) || value <= 0) {
-    throw new Error(`${name} must be a positive safe integer`);
+    throw new Error(`${name} must be a positive safe integer`)
   }
 }
 
 function assertPrice(pricePaise: number): void {
-  assertPositiveInteger(pricePaise, 'Price');
+  assertPositiveInteger(pricePaise, 'Price')
 }
 
 export function createTradingAccount(
@@ -73,33 +87,150 @@ export function createTradingAccount(
     orders: [],
     reservedCashByOrder: {},
     reservedSharesByOrder: {},
+    automationRules: [],
+    reservedSharesByAutomationRule: {},
     ledger: [],
     settledOrderIds: [],
-  };
+  }
 }
 
 function getReservedShares(
   account: TradingAccount,
   stockId: StockId,
 ): number {
-  return account.orders.reduce((total, order) => {
+  const orderReservations = account.orders.reduce((total, order) => {
     if (
       order.stockId === stockId &&
       order.side === 'sell' &&
       order.status === 'pending'
     ) {
-      return total + (account.reservedSharesByOrder[order.id] ?? 0);
+      return total + (account.reservedSharesByOrder[order.id] ?? 0)
     }
+    return total
+  }, 0)
 
-    return total;
-  }, 0);
+  const automationReservations = account.automationRules.reduce(
+    (total, rule) => {
+      if (rule.stockId === stockId && rule.status === 'active') {
+        return total + (account.reservedSharesByAutomationRule[rule.id] ?? 0)
+      }
+      return total
+    },
+    0,
+  )
+
+  return orderReservations + automationReservations
 }
 
 function getOwnedShares(
   portfolio: Portfolio,
   stockId: StockId,
 ): number {
-  return portfolio.holdings[keyOf(stockId)]?.quantity ?? 0;
+  return portfolio.holdings[keyOf(stockId)]?.quantity ?? 0
+}
+
+/** Add an active exit rule and reserve its shares immediately. */
+export function addTradingAutomationRule(
+  account: TradingAccount,
+  rule: AutomationRule,
+): TradingAccount {
+  if (rule.status !== 'active') {
+    throw new Error('Only active automation rules can be added')
+  }
+
+  const owned = getOwnedShares(account.portfolio, rule.stockId)
+  const alreadyReserved = getReservedShares(account, rule.stockId)
+
+  if (owned - alreadyReserved < rule.quantity) {
+    throw new Error('Insufficient available shares for automation rule')
+  }
+
+  const automationRules = addAutomationRule(account.automationRules, rule)
+
+  return {
+    ...account,
+    automationRules,
+    reservedSharesByAutomationRule: {
+      ...account.reservedSharesByAutomationRule,
+      [rule.id]: rule.quantity,
+    },
+  }
+}
+
+/** Cancel an active exit rule and release its reserved shares. */
+export function cancelTradingAutomationRule(
+  account: TradingAccount,
+  ruleId: string,
+): TradingAccount {
+  const automationRules = cancelAutomationRule(
+    account.automationRules,
+    ruleId,
+  )
+  const reservedSharesByAutomationRule = {
+    ...account.reservedSharesByAutomationRule,
+  }
+  delete reservedSharesByAutomationRule[ruleId]
+
+  return {
+    ...account,
+    automationRules,
+    reservedSharesByAutomationRule,
+  }
+}
+
+/**
+ * Evaluate active rules and convert every trigger into a reserved market SELL.
+ * The reservation moves from the rule to the order atomically.
+ * The caller should then run processTradingOrders at the same simulation tick.
+ */
+export function processTradingAutomations(
+  account: TradingAccount,
+  snapshots: PriceSnapshot[],
+): AutomationExecutionResult {
+  const result = processAutomationRules(account.automationRules, snapshots)
+  const nextReservedByRule = { ...account.reservedSharesByAutomationRule }
+  const nextReservedByOrder = { ...account.reservedSharesByOrder }
+  const nextOrders = [...account.orders]
+
+  for (const trigger of result.triggers) {
+    const reserved = nextReservedByRule[trigger.ruleId] ?? 0
+
+    if (reserved !== trigger.quantity) {
+      throw new Error(
+        `Automation share reservation is missing or invalid: ${trigger.ruleId}`,
+      )
+    }
+
+    const orderId = `automation:${trigger.ruleId}`
+
+    if (nextOrders.some((order) => order.id === orderId)) {
+      throw new Error(`Automation order ID already exists: ${orderId}`)
+    }
+
+    nextOrders.push({
+      id: orderId,
+      stockId: trigger.stockId,
+      side: 'sell',
+      type: 'market',
+      quantity: trigger.quantity,
+      createdAt: trigger.triggeredAt,
+      status: 'pending',
+    })
+
+    nextReservedByOrder[orderId] = reserved
+    delete nextReservedByRule[trigger.ruleId]
+  }
+
+  return {
+    account: {
+      ...account,
+      automationRules: result.rules,
+      orders: nextOrders,
+      reservedSharesByOrder: nextReservedByOrder,
+      reservedSharesByAutomationRule: nextReservedByRule,
+    },
+    triggers: result.triggers,
+  }
 }
 
 export function placeTradingOrder(
@@ -110,75 +241,74 @@ export function placeTradingOrder(
   orderId: string,
 ): TradingAccount {
   if (!orderId.trim()) {
-    throw new Error('Order ID is required');
+    throw new Error('Order ID is required')
   }
 
   if (account.orders.some((order) => order.id === orderId)) {
-    throw new Error('Order ID already exists');
+    throw new Error('Order ID already exists')
   }
 
   if (request.stockId !== currentQuote.stockId) {
-    throw new Error('Quote does not match the requested stock');
+    throw new Error('Quote does not match the requested stock')
   }
 
-  assertPositiveInteger(request.quantity, 'Quantity');
-  assertPrice(currentQuote.pricePaise);
+  assertPositiveInteger(request.quantity, 'Quantity')
+  assertPrice(currentQuote.pricePaise)
+
   if (currentQuote.maxBuyPricePaise !== undefined) {
-  assertPrice(currentQuote.maxBuyPricePaise);
-
-  if (currentQuote.maxBuyPricePaise < currentQuote.pricePaise) {
-    throw new Error('Maximum BUY price cannot be below the current price');
+    assertPrice(currentQuote.maxBuyPricePaise)
+    if (currentQuote.maxBuyPricePaise < currentQuote.pricePaise) {
+      throw new Error('Maximum BUY price cannot be below the current price')
+    }
   }
-}
 
   if (!Number.isSafeInteger(tick) || tick < 0) {
-    throw new Error('Invalid order tick');
+    throw new Error('Invalid order tick')
   }
 
   if (request.type === 'limit') {
     if (request.limitPricePaise === undefined) {
-      throw new Error('Limit orders require a limit price');
+      throw new Error('Limit orders require a limit price')
     }
-
-    assertPrice(request.limitPricePaise);
+    assertPrice(request.limitPricePaise)
   }
 
   if (request.type === 'market' && request.limitPricePaise !== undefined) {
-    throw new Error('Market orders cannot have a limit price');
+    throw new Error('Market orders cannot have a limit price')
   }
 
-  let nextWallet = account.wallet;
-  const nextReservedCash = { ...account.reservedCashByOrder };
-  const nextReservedShares = { ...account.reservedSharesByOrder };
+  let nextWallet = account.wallet
+  const nextReservedCash = { ...account.reservedCashByOrder }
+  const nextReservedShares = { ...account.reservedSharesByOrder }
 
   if (request.side === 'buy') {
     const reservationPrice =
-     request.type === 'limit'
-    ? request.limitPricePaise!
-    : currentQuote.maxBuyPricePaise ?? currentQuote.pricePaise;
+      request.type === 'limit'
+        ? request.limitPricePaise!
+        : currentQuote.maxBuyPricePaise ?? currentQuote.pricePaise
 
-    const reservation = reservationPrice * request.quantity;
+    const reservation = reservationPrice * request.quantity
 
     if (!Number.isSafeInteger(reservation)) {
-      throw new Error('Order value exceeds the safe integer range');
+      throw new Error('Order value exceeds the safe integer range')
     }
 
     if (getAvailableCash(nextWallet) < reservation) {
-      throw new Error('Insufficient available cash');
+      throw new Error('Insufficient available cash')
     }
 
-    nextWallet = reserveCash(nextWallet, reservation);
-    nextReservedCash[orderId] = reservation;
+    nextWallet = reserveCash(nextWallet, reservation)
+    nextReservedCash[orderId] = reservation
   } else {
-    const owned = getOwnedShares(account.portfolio, request.stockId);
-    const alreadyReserved = getReservedShares(account, request.stockId);
-    const availableShares = owned - alreadyReserved;
+    const owned = getOwnedShares(account.portfolio, request.stockId)
+    const alreadyReserved = getReservedShares(account, request.stockId)
+    const availableShares = owned - alreadyReserved
 
     if (availableShares < request.quantity) {
-      throw new Error('Insufficient available shares');
+      throw new Error('Insufficient available shares')
     }
 
-    nextReservedShares[orderId] = request.quantity;
+    nextReservedShares[orderId] = request.quantity
   }
 
   const order: Order = {
@@ -192,7 +322,7 @@ export function placeTradingOrder(
       : {}),
     createdAt: tick,
     status: 'pending',
-  };
+  }
 
   return {
     ...account,
@@ -200,35 +330,35 @@ export function placeTradingOrder(
     orders: [...account.orders, order],
     reservedCashByOrder: nextReservedCash,
     reservedSharesByOrder: nextReservedShares,
-  };
+  }
 }
 
 export function cancelTradingOrder(
   account: TradingAccount,
   orderId: string,
 ): TradingAccount {
-  const order = account.orders.find((item) => item.id === orderId);
+  const order = account.orders.find((item) => item.id === orderId)
 
   if (!order) {
-    throw new Error('Order not found');
+    throw new Error('Order not found')
   }
 
   if (order.status !== 'pending') {
-    throw new Error('Only pending orders can be cancelled');
+    throw new Error('Only pending orders can be cancelled')
   }
 
-  let nextWallet = account.wallet;
-  const nextReservedCash = { ...account.reservedCashByOrder };
-  const nextReservedShares = { ...account.reservedSharesByOrder };
+  let nextWallet = account.wallet
+  const nextReservedCash = { ...account.reservedCashByOrder }
+  const nextReservedShares = { ...account.reservedSharesByOrder }
 
-  const reservedCash = nextReservedCash[orderId] ?? 0;
+  const reservedCash = nextReservedCash[orderId] ?? 0
 
   if (reservedCash > 0) {
-    nextWallet = releaseReservedCash(nextWallet, reservedCash);
-    delete nextReservedCash[orderId];
+    nextWallet = releaseReservedCash(nextWallet, reservedCash)
+    delete nextReservedCash[orderId]
   }
 
-  delete nextReservedShares[orderId];
+  delete nextReservedShares[orderId]
 
   return {
     ...account,
@@ -240,23 +370,23 @@ export function cancelTradingOrder(
     ),
     reservedCashByOrder: nextReservedCash,
     reservedSharesByOrder: nextReservedShares,
-  };
+  }
 }
 
 function canExecute(order: Order, pricePaise: number): boolean {
   if (order.type === 'market') {
-    return true;
+    return true
   }
 
   if (order.limitPricePaise === undefined) {
-    return false;
+    return false
   }
 
   if (order.side === 'buy') {
-    return pricePaise <= order.limitPricePaise;
+    return pricePaise <= order.limitPricePaise
   }
 
-  return pricePaise >= order.limitPricePaise;
+  return pricePaise >= order.limitPricePaise
 }
 
 export function processTradingOrders(
@@ -266,89 +396,75 @@ export function processTradingOrders(
 ): ExecutionResult {
   const quoteMap = new Map(
     quotes.map((quote) => [keyOf(quote.stockId), quote]),
-  );
+  )
 
-  let nextAccount = account;
-  const fills: TradeFill[] = [];
-  const rejectedOrderIds: string[] = [];
+  let nextAccount = account
+  const fills: TradeFill[] = []
+  const rejectedOrderIds: string[] = []
 
   for (const order of account.orders) {
     if (order.status !== 'pending' || tick < order.createdAt) {
-      continue;
+      continue
     }
 
-    const quote = quoteMap.get(keyOf(order.stockId));
+    const quote = quoteMap.get(keyOf(order.stockId))
+    if (!quote) continue
 
-    if (!quote) {
-      continue;
-    }
+    assertPrice(quote.pricePaise)
+    if (!canExecute(order, quote.pricePaise)) continue
 
-    assertPrice(quote.pricePaise);
-
-    if (!canExecute(order, quote.pricePaise)) {
-      continue;
-    }
-
-    const notionalPaise = quote.pricePaise * order.quantity;
-
+    const notionalPaise = quote.pricePaise * order.quantity
     if (!Number.isSafeInteger(notionalPaise)) {
-      throw new Error('Trade value exceeds the safe integer range');
+      throw new Error('Trade value exceeds the safe integer range')
     }
 
     if (order.side === 'buy') {
-      const reserved = nextAccount.reservedCashByOrder[order.id] ?? 0;
-
-      // The market price may have risen above the reserved amount.
-      // Reject the order rather than allowing a negative cash balance.
+      const reserved = nextAccount.reservedCashByOrder[order.id] ?? 0
       if (notionalPaise > reserved) {
-        nextAccount = cancelTradingOrder(nextAccount, order.id);
-        rejectedOrderIds.push(order.id);
-        continue;
+        nextAccount = cancelTradingOrder(nextAccount, order.id)
+        rejectedOrderIds.push(order.id)
+        continue
       }
     } else {
-      const reserved = nextAccount.reservedSharesByOrder[order.id] ?? 0;
-
+      const reserved = nextAccount.reservedSharesByOrder[order.id] ?? 0
       if (reserved < order.quantity) {
-        nextAccount = cancelTradingOrder(nextAccount, order.id);
-        rejectedOrderIds.push(order.id);
-        continue;
+        nextAccount = cancelTradingOrder(nextAccount, order.id)
+        rejectedOrderIds.push(order.id)
+        continue
       }
     }
 
     const fill = {
-    id: `${order.id}:fill`,
-    orderId: order.id,
-    stockId: order.stockId,
-    side: order.side,
-    quantity: order.quantity,
-    pricePaise: quote.pricePaise,
-    notionalPaise,
-    executedAt: tick,
-    } as TradeFill;
+      id: `${order.id}:fill`,
+      orderId: order.id,
+      stockId: order.stockId,
+      side: order.side,
+      quantity: order.quantity,
+      pricePaise: quote.pricePaise,
+      notionalPaise,
+      executedAt: tick,
+    } as TradeFill
 
-    let nextWallet = nextAccount.wallet;
-    let nextPortfolio = nextAccount.portfolio;
+    let nextWallet = nextAccount.wallet
+    let nextPortfolio = nextAccount.portfolio
 
     if (order.side === 'buy') {
-      const reserved = nextAccount.reservedCashByOrder[order.id] ?? 0;
-      const unusedReservation = reserved - notionalPaise;
-
+      const reserved = nextAccount.reservedCashByOrder[order.id] ?? 0
+      const unusedReservation = reserved - notionalPaise
       if (unusedReservation > 0) {
-        nextWallet = releaseReservedCash(nextWallet, unusedReservation);
+        nextWallet = releaseReservedCash(nextWallet, unusedReservation)
       }
-
-      nextWallet = spendReservedCash(nextWallet, notionalPaise);
+      nextWallet = spendReservedCash(nextWallet, notionalPaise)
     } else {
-      nextWallet = creditCash(nextWallet, notionalPaise);
+      nextWallet = creditCash(nextWallet, notionalPaise)
     }
 
-    nextPortfolio = applyTradeFill(nextPortfolio, fill);
+    nextPortfolio = applyTradeFill(nextPortfolio, fill)
 
-    const nextReservedCash = { ...nextAccount.reservedCashByOrder };
-    const nextReservedShares = { ...nextAccount.reservedSharesByOrder };
-
-    delete nextReservedCash[order.id];
-    delete nextReservedShares[order.id];
+    const nextReservedCash = { ...nextAccount.reservedCashByOrder }
+    const nextReservedShares = { ...nextAccount.reservedSharesByOrder }
+    delete nextReservedCash[order.id]
+    delete nextReservedShares[order.id]
 
     nextAccount = {
       ...nextAccount,
@@ -368,14 +484,14 @@ export function processTradingOrders(
       reservedSharesByOrder: nextReservedShares,
       ledger: [...nextAccount.ledger, fill],
       settledOrderIds: [...nextAccount.settledOrderIds, order.id],
-    };
+    }
 
-    fills.push(fill);
+    fills.push(fill)
   }
 
   return {
     account: nextAccount,
     fills,
     rejectedOrderIds,
-  };
+  }
 }
