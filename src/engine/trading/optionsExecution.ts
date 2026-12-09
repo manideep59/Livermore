@@ -51,6 +51,14 @@ export interface OptionTradeFill {
   notionalPaise: number
   executedAtTick: Tick
   realisedPnlPaise: number
+  /** Limit order that generated this execution, when applicable. */
+  orderId?: string
+  /** Stable fill identity shared with the controller order's fill record. */
+  fillId?: string
+  /** Theoretical premium before execution slippage, in paise. */
+  referencePremiumPaise?: number
+  /** Absolute adverse execution difference from the reference premium. */
+  slippagePaise?: number
 }
 
 export interface OptionsTradingAccount extends TradingAccount {
