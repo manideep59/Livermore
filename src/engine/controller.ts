@@ -13,12 +13,13 @@ import {
   cancelTradingOrder,
   processTradingOrders,
   addTradingAutomationRule,
+  addTradingOcoPair,
   cancelTradingAutomationRule,
   processTradingAutomations,
   type ExecutionRequest,
   type TradingAccount,
 } from './trading/execution'
-import type { AutomationRule } from './trading/automation'
+import type { AutomationRule, StopLossRule, TakeProfitRule } from './trading/automation'
 import { createWallet } from './trading/wallet'
 import { createPortfolio } from './trading/portfolio'
 
@@ -128,6 +129,38 @@ export function addControllerAutomationRule(
   return {
     ...state,
     tradingAccount: addTradingAutomationRule(state.tradingAccount, rule),
+  }
+}
+
+/** Add a stop-loss / take-profit OCO pair through the simulation controller. */
+export function addControllerOcoPair(
+  state: SimulationControllerState,
+  stopLossRule: StopLossRule,
+  takeProfitRule: TakeProfitRule,
+  groupId: string,
+): SimulationControllerState {
+  const stopLossStockExists = state.game.stocks.some(
+    (stock) => stock.id === stopLossRule.stockId,
+  )
+  const takeProfitStockExists = state.game.stocks.some(
+    (stock) => stock.id === takeProfitRule.stockId,
+  )
+
+  if (!stopLossStockExists) {
+    throw new Error(`Stock not found: ${String(stopLossRule.stockId)}`)
+  }
+  if (!takeProfitStockExists) {
+    throw new Error(`Stock not found: ${String(takeProfitRule.stockId)}`)
+  }
+
+  return {
+    ...state,
+    tradingAccount: addTradingOcoPair(
+      state.tradingAccount,
+      stopLossRule,
+      takeProfitRule,
+      groupId,
+    ),
   }
 }
 

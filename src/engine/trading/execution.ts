@@ -21,6 +21,7 @@ import {
 import {
   addAutomationRule,
   cancelAutomationRule,
+  pairStopLossAndTakeProfit,
   processAutomationRules,
   type AutomationRule,
   type AutomationTrigger,
@@ -48,6 +49,8 @@ export interface TradingAccount {
   reservedSharesByOrder: Record<string, number>
   automationRules: AutomationRule[]
   reservedSharesByAutomationRule: Record<string, number>
+  /** One share reservation per active OCO pair, keyed by group ID. */
+  reservedSharesByOcoGroup: Record<string, number>
   ledger: TradeFill[]
   settledOrderIds: string[]
 }
@@ -89,6 +92,7 @@ export function createTradingAccount(
     reservedSharesByOrder: {},
     automationRules: [],
     reservedSharesByAutomationRule: {},
+    reservedSharesByOcoGroup: {},
     ledger: [],
     settledOrderIds: [],
   }
@@ -109,12 +113,23 @@ function getReservedShares(
     return total
   }, 0)
 
+  const seenOcoGroups = new Set<string>()
   const automationReservations = account.automationRules.reduce(
     (total, rule) => {
-      if (rule.stockId === stockId && rule.status === 'active') {
-        return total + (account.reservedSharesByAutomationRule[rule.id] ?? 0)
+      if (rule.stockId !== stockId || rule.status !== 'active') {
+        return total
       }
-      return total
+
+      if (rule.ocoGroupId) {
+        if (seenOcoGroups.has(rule.ocoGroupId)) {
+          return total
+        }
+
+        seenOcoGroups.add(rule.ocoGroupId)
+        return total + (account.reservedSharesByOcoGroup[rule.ocoGroupId] ?? 0)
+      }
+
+      return total + (account.reservedSharesByAutomationRule[rule.id] ?? 0)
     },
     0,
   )
@@ -157,11 +172,57 @@ export function addTradingAutomationRule(
   }
 }
 
+/**
+ * Add a stop-loss / take-profit OCO pair.
+ * The two rules share one reservation, keyed by groupId.
+ */
+export function addTradingOcoPair(
+  account: TradingAccount,
+  stopLossRule: AutomationRule,
+  takeProfitRule: AutomationRule,
+  groupId: string,
+): TradingAccount {
+  if (stopLossRule.status !== 'active' || takeProfitRule.status !== 'active') {
+    throw new Error('Only active automation rules can be added')
+  }
+
+  const owned = getOwnedShares(account.portfolio, stopLossRule.stockId)
+  const alreadyReserved = getReservedShares(account, stopLossRule.stockId)
+
+  if (owned - alreadyReserved < stopLossRule.quantity) {
+    throw new Error('Insufficient available shares for OCO pair')
+  }
+
+  const withStopLoss = addAutomationRule(account.automationRules, stopLossRule)
+  const withBothRules = addAutomationRule(withStopLoss, takeProfitRule)
+  const pairedRules = pairStopLossAndTakeProfit(
+    withBothRules,
+    stopLossRule.id,
+    takeProfitRule.id,
+    groupId,
+  )
+
+  return {
+    ...account,
+    automationRules: pairedRules,
+    reservedSharesByOcoGroup: {
+      ...account.reservedSharesByOcoGroup,
+      [groupId]: stopLossRule.quantity,
+    },
+  }
+}
+
 /** Cancel an active exit rule and release its reserved shares. */
 export function cancelTradingAutomationRule(
   account: TradingAccount,
   ruleId: string,
 ): TradingAccount {
+  const targetRule = account.automationRules.find((rule) => rule.id === ruleId)
+
+  if (!targetRule) {
+    throw new Error(`Automation rule not found: ${ruleId}`)
+  }
+
   const automationRules = cancelAutomationRule(
     account.automationRules,
     ruleId,
@@ -169,12 +230,21 @@ export function cancelTradingAutomationRule(
   const reservedSharesByAutomationRule = {
     ...account.reservedSharesByAutomationRule,
   }
-  delete reservedSharesByAutomationRule[ruleId]
+  const reservedSharesByOcoGroup = {
+    ...account.reservedSharesByOcoGroup,
+  }
+
+  if (targetRule.ocoGroupId) {
+    delete reservedSharesByOcoGroup[targetRule.ocoGroupId]
+  } else {
+    delete reservedSharesByAutomationRule[ruleId]
+  }
 
   return {
     ...account,
     automationRules,
     reservedSharesByAutomationRule,
+    reservedSharesByOcoGroup,
   }
 }
 
@@ -189,11 +259,22 @@ export function processTradingAutomations(
 ): AutomationExecutionResult {
   const result = processAutomationRules(account.automationRules, snapshots)
   const nextReservedByRule = { ...account.reservedSharesByAutomationRule }
+  const nextReservedByOcoGroup = { ...account.reservedSharesByOcoGroup }
   const nextReservedByOrder = { ...account.reservedSharesByOrder }
   const nextOrders = [...account.orders]
 
   for (const trigger of result.triggers) {
-    const reserved = nextReservedByRule[trigger.ruleId] ?? 0
+    const triggeredRule = account.automationRules.find(
+      (rule) => rule.id === trigger.ruleId,
+    )
+
+    if (!triggeredRule) {
+      throw new Error(`Triggered automation rule not found: ${trigger.ruleId}`)
+    }
+
+    const reserved = triggeredRule.ocoGroupId
+      ? nextReservedByOcoGroup[triggeredRule.ocoGroupId] ?? 0
+      : nextReservedByRule[trigger.ruleId] ?? 0
 
     if (reserved !== trigger.quantity) {
       throw new Error(
@@ -218,7 +299,12 @@ export function processTradingAutomations(
     })
 
     nextReservedByOrder[orderId] = reserved
-    delete nextReservedByRule[trigger.ruleId]
+
+    if (triggeredRule.ocoGroupId) {
+      delete nextReservedByOcoGroup[triggeredRule.ocoGroupId]
+    } else {
+      delete nextReservedByRule[trigger.ruleId]
+    }
   }
 
   return {
@@ -228,6 +314,7 @@ export function processTradingAutomations(
       orders: nextOrders,
       reservedSharesByOrder: nextReservedByOrder,
       reservedSharesByAutomationRule: nextReservedByRule,
+      reservedSharesByOcoGroup: nextReservedByOcoGroup,
     },
     triggers: result.triggers,
   }
