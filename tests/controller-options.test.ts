@@ -13,6 +13,8 @@ import {
   createSimulationController,
   enableControllerOptions,
   placeControllerOrder,
+  placeControllerOptionOrder,
+  cancelControllerOptionOrder,
 } from '../src/engine/controller'
 import { getOptionExpiryTick } from '../src/engine/options/contracts'
 import type { OptionContract } from '../src/engine/options/contracts'
@@ -228,4 +230,174 @@ describe('controller option trade APIs', () => {
       lots: 1,
     })).toThrow('Options are not enabled')
   })
+})
+
+
+describe('controller option limit orders', () => {
+  it('reserves premium for a BUY limit and fills when the simulated premium is within the limit', () => {
+    const game = createInitialGameState('option-limit-buy')
+    const stock = game.stocks[0]
+    const spot = Math.round(game.quotes.find((item) => item.stockId === stock.id)!.price * 100)
+    const contract = contractFor(stock.id, tickToParts(game.tick).dayIndex + 2, spot)
+    const enabled = enableControllerOptions(createSimulationController(game))
+    const placed = placeControllerOptionOrder(enabled, {
+      orderId: 'option-buy-limit-1',
+      side: 'buy',
+      contract,
+      lots: 1,
+      limitPricePaise: 100_000,
+    })
+    expect(placed.optionsAccount!.wallet.reservedCashPaise).toBe(100_000)
+    const next = advanceControllerByMinutes(placed, 1)
+    expect(next.optionOrders?.[0].status).toBe('filled')
+    expect(next.optionsAccount!.optionPositions).toHaveLength(1)
+    expect(next.optionsAccount!.wallet.reservedCashPaise).toBe(0)
+    expect(next.optionsAccount!.optionTradeLedger).toHaveLength(1)
+  })
+
+  it('cancels a pending BUY limit and releases its reserved premium', () => {
+    const game = createInitialGameState('option-limit-cancel')
+    const stock = game.stocks[0]
+    const spot = Math.round(game.quotes.find((item) => item.stockId === stock.id)!.price * 100)
+    const contract = contractFor(stock.id, tickToParts(game.tick).dayIndex + 2, spot)
+    const enabled = enableControllerOptions(createSimulationController(game))
+    const placed = placeControllerOptionOrder(enabled, {
+      orderId: 'option-buy-cancel-1',
+      side: 'buy',
+      contract,
+      lots: 1,
+      limitPricePaise: 100_000,
+    })
+    const cancelled = cancelControllerOptionOrder(placed, 'option-buy-cancel-1')
+    expect(cancelled.optionOrders?.[0].status).toBe('cancelled')
+    expect(cancelled.optionsAccount!.wallet.reservedCashPaise).toBe(0)
+  })
+
+  it('requires an existing long position and reserves its lots for a SELL limit', async () => {
+    const game = createInitialGameState('option-limit-sell')
+    const stock = game.stocks[0]
+    const spot = Math.round(game.quotes.find((item) => item.stockId === stock.id)!.price * 100)
+    const contract = contractFor(stock.id, tickToParts(game.tick).dayIndex + 2, spot)
+    const enabled = enableControllerOptions(createSimulationController(game))
+    const opened = (await import('../src/engine/controller')).placeControllerOptionTrade(enabled, {
+      tradeId: 'option-sell-open',
+      action: 'open-long',
+      contract,
+      lots: 2,
+    })
+    const positionId = 'option-position:option-sell-open'
+    const placed = placeControllerOptionOrder(opened, {
+      orderId: 'option-sell-limit-1',
+      side: 'sell',
+      contract,
+      lots: 1,
+      limitPricePaise: 1,
+      positionId,
+    })
+    expect(placed.optionOrders?.[0].status).toBe('pending')
+    expect(() => placeControllerOptionOrder(placed, {
+      orderId: 'option-sell-limit-too-many',
+      side: 'sell',
+      contract,
+      lots: 2,
+      limitPricePaise: 1,
+      positionId,
+    })).toThrow('Insufficient unreserved long option lots')
+  })
+})
+
+
+describe('controller short-option limit orders', () => {
+  it('reserves margin and fills a short limit when premium reaches the limit', () => {
+    const game = createInitialGameState('option-limit-short-fill')
+    const stock = game.stocks[0]
+    const spot = Math.round(game.quotes.find((item) => item.stockId === stock.id)!.price * 100)
+    const contract = contractFor(stock.id, tickToParts(game.tick).dayIndex + 2, spot, 'PE')
+    const enabled = enableControllerOptions(createSimulationController(game))
+    const placed = placeControllerOptionOrder(enabled, {
+      orderId: 'option-short-limit-1',
+      side: 'short',
+      contract,
+      lots: 1,
+      limitPricePaise: 1,
+    })
+
+    const reservedMargin = placed.reservedOptionMarginByOrder?.['option-short-limit-1'] ?? 0
+    expect(reservedMargin).toBeGreaterThan(0)
+    expect(placed.optionsAccount!.wallet.reservedCashPaise).toBe(reservedMargin)
+
+    const next = advanceControllerByMinutes(placed, 1)
+    expect(next.optionOrders?.[0].status).toBe('filled')
+    expect(next.optionsAccount!.optionPositions).toHaveLength(1)
+    expect(next.optionsAccount!.optionPositions[0].side).toBe('short')
+    expect(next.optionsAccount!.optionPositions[0].marginReservedPaise).toBeGreaterThan(0)
+    expect(next.reservedOptionMarginByOrder?.['option-short-limit-1']).toBeUndefined()
+    expect(next.tradingAccount.wallet).toEqual(next.optionsAccount!.wallet)
+  })
+
+  it('cancels a pending short limit and releases its reserved margin', () => {
+    const game = createInitialGameState('option-limit-short-cancel')
+    const stock = game.stocks[0]
+    const spot = Math.round(game.quotes.find((item) => item.stockId === stock.id)!.price * 100)
+    const contract = contractFor(stock.id, tickToParts(game.tick).dayIndex + 2, spot)
+    const enabled = enableControllerOptions(createSimulationController(game))
+    const placed = placeControllerOptionOrder(enabled, {
+      orderId: 'option-short-cancel-1',
+      side: 'short',
+      contract,
+      lots: 1,
+      limitPricePaise: 1,
+    })
+    const reserved = placed.reservedOptionMarginByOrder?.['option-short-cancel-1'] ?? 0
+    expect(reserved).toBeGreaterThan(0)
+
+    const cancelled = cancelControllerOptionOrder(placed, 'option-short-cancel-1')
+    expect(cancelled.optionOrders?.[0].status).toBe('cancelled')
+    expect(cancelled.optionsAccount!.wallet.reservedCashPaise).toBe(0)
+    expect(cancelled.reservedOptionMarginByOrder?.['option-short-cancel-1']).toBeUndefined()
+  })
+
+  it('rejects a short limit when the wallet cannot reserve its margin', () => {
+    const game = createInitialGameState('option-limit-short-insufficient')
+    const stock = game.stocks[0]
+    const spot = Math.round(game.quotes.find((item) => item.stockId === stock.id)!.price * 100)
+    const contract = contractFor(stock.id, tickToParts(game.tick).dayIndex + 2, spot)
+    const base = enableControllerOptions(createSimulationController(game))
+    const poorWallet = { ...base.optionsAccount!.wallet, cashBalancePaise: 100, reservedCashPaise: 0 }
+    const poorAccount = { ...base.optionsAccount!, wallet: poorWallet }
+    const poorState = { ...base, optionsAccount: poorAccount, tradingAccount: poorAccount }
+
+    expect(() => placeControllerOptionOrder(poorState, {
+      orderId: 'option-short-insufficient-1',
+      side: 'short',
+      contract,
+      lots: 1,
+      limitPricePaise: 1,
+    })).toThrow('Insufficient available cash to reserve')
+  })
+
+  it('releases reserved short margin when the contract expires before execution', () => {
+    const game = createInitialGameState('option-limit-short-expiry', {
+      startTick: makeTick(2026, 1, 5, 15, 29),
+    })
+    const stock = game.stocks[0]
+    const spot = Math.round(game.quotes.find((item) => item.stockId === stock.id)!.price * 100)
+    const contract = contractFor(stock.id, tickToParts(game.tick).dayIndex, spot, 'CE')
+    const enabled = enableControllerOptions(createSimulationController(game))
+    const placed = placeControllerOptionOrder(enabled, {
+      orderId: 'option-short-expiry-1',
+      side: 'short',
+      contract,
+      lots: 1,
+      limitPricePaise: 1,
+    })
+    expect(placed.optionsAccount!.wallet.reservedCashPaise).toBeGreaterThan(0)
+
+    const next = advanceControllerByMinutes(placed, 1)
+    expect(next.optionOrders?.[0].status).toBe('cancelled')
+    expect(next.optionOrders?.[0].rejectionReason).toBe('Contract expired before execution')
+    expect(next.optionsAccount!.wallet.reservedCashPaise).toBe(0)
+    expect(next.reservedOptionMarginByOrder?.['option-short-expiry-1']).toBeUndefined()
+  })
+
 })

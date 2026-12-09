@@ -41,7 +41,7 @@ import { revalueOptionsMargin, type OptionPositionMark } from './trading/options
 import { priceOptionContract } from './options/market'
 import type { OptionContract } from './options/contracts'
 import { executeOptionTrade, type OptionTradeAction } from './trading/optionsTrading'
-import { releaseReservedCash } from './trading/wallet'
+import { releaseReservedCash, reserveCash } from './trading/wallet'
 import type { OptionSettlementStyle } from './options/settlement'
 
 export type SimulationSpeed = 1 | 5 | 20 | 100
@@ -70,6 +70,23 @@ export interface ControllerOptionTradeRequest {
   positionId?: string
 }
 
+export type ControllerOptionOrderSide = 'buy' | 'sell' | 'short'
+export type ControllerOptionOrderStatus = 'pending' | 'filled' | 'cancelled' | 'rejected'
+
+export interface ControllerOptionOrder {
+  id: string
+  side: ControllerOptionOrderSide
+  contract: OptionContract
+  lots: number
+  limitPricePaise: number
+  positionId?: string
+  createdAt: number
+  status: ControllerOptionOrderStatus
+  filledAt?: number
+  fillPricePaise?: number
+  rejectionReason?: string
+}
+
 export interface SimulationControllerState {
   game: GameState
   history: MarketHistory
@@ -77,6 +94,12 @@ export interface SimulationControllerState {
   /** Present only after options have been attached to this game profile. */
   optionsAccount?: SquareOffManagedAccount
   optionsConfig?: ControllerOptionsConfig
+  /** Pending and historical option limit orders for this game profile. */
+  optionOrders?: ControllerOptionOrder[]
+  /** Buy-order premium reservations, keyed by option order ID. */
+  reservedOptionCashByOrder?: Record<string, number>
+  /** Pending short-order margin reservations, keyed by option order ID. */
+  reservedOptionMarginByOrder?: Record<string, number>
   isPlaying: boolean
   speed: SimulationSpeed
 }
@@ -413,6 +436,290 @@ export function placeControllerOptionTrade(
   }
 }
 
+/**
+ * Estimate the incremental portfolio margin required for a pending short order.
+ * Existing open short margin and other pending short-order reservations are
+ * deducted so the same risk requirement is not reserved twice.
+ */
+function getControllerShortOrderMargin(
+  state: SimulationControllerState,
+  contract: OptionContract,
+  lots: number,
+  orderId: string,
+  positionId?: string,
+): number {
+  const account = state.optionsAccount!
+  const config = state.optionsConfig ?? DEFAULT_CONTROLLER_OPTIONS_CONFIG
+  const open = account.optionPositions.filter((position) => position.status === 'open')
+  const { markets } = getUnderlyingData(state.game, account, config.riskFreeRate)
+  if (!markets.some((market) => market.underlyingStockId === contract.underlyingStockId)) {
+    const stock = state.game.stocks.find((item) => item.id === contract.underlyingStockId)
+    const quote = state.game.quotes.find((item) => item.stockId === contract.underlyingStockId)
+    if (!stock || !quote) throw new Error(`Underlying stock not found: ${String(contract.underlyingStockId)}`)
+    markets.push({
+      underlyingStockId: stock.id,
+      spotPricePaise: rupeesToPaise(quote.price),
+      annualVolatility: stock.annualVol,
+      riskFreeRate: config.riskFreeRate,
+    })
+  }
+
+  const marks: OptionPositionMark[] = open.map((position) => {
+    const mark = getControllerOptionQuote(state, position.contract)
+    if (mark.status !== 'active') throw new Error(`Option position is expired: ${position.positionId}`)
+    return { positionId: position.positionId, markPremiumPaise: mark.premiumPaise }
+  })
+  const targetId = positionId ?? `option-position:${orderId}:pending`
+  const existingTarget = open.find((position) => position.positionId === targetId)
+  if (existingTarget && (existingTarget.side !== 'short' || existingTarget.contract.id !== contract.id)) {
+    throw new Error('An existing position must be an open short on the same contract')
+  }
+  const candidateQuote = getControllerOptionQuote(state, contract)
+  if (candidateQuote.status !== 'active') throw new Error('Expired option contracts cannot be ordered')
+  const riskPositions: RiskPosition[] = open
+    .filter((position) => position.positionId !== targetId)
+    .map((position) => ({
+      positionId: position.positionId,
+      contract: position.contract,
+      side: position.side,
+      lots: position.lots,
+      markPremiumPaise: marks.find((mark) => mark.positionId === position.positionId)!.markPremiumPaise,
+    }))
+  riskPositions.push({
+    positionId: targetId,
+    contract,
+    side: 'short',
+    lots: lots + (existingTarget?.lots ?? 0),
+    markPremiumPaise: candidateQuote.premiumPaise,
+  })
+  const report = calculateOptionsRisk(riskPositions, markets, state.game.tick, config.riskConfig)
+  const openShortReserved = open
+    .filter((position) => position.side === 'short')
+    .reduce((sum, position) => sum + (position.marginReservedPaise ?? 0), 0)
+  const pendingReserved = Object.values(state.reservedOptionMarginByOrder ?? {})
+    .reduce((sum, amount) => sum + amount, 0)
+  const alreadyReserved = openShortReserved + pendingReserved
+  if (!Number.isSafeInteger(alreadyReserved)) throw new Error('Existing and pending option margin exceeds safe integer limits')
+  return Math.max(1, report.totalMarginRequiredPaise - alreadyReserved)
+}
+
+/**
+ * Place a limit order for a long option. BUY locks the maximum premium;
+ * SELL reserves lots from an existing long position.
+ */
+export function placeControllerOptionOrder(
+  state: SimulationControllerState,
+  request: {
+    orderId: string
+    side: ControllerOptionOrderSide
+    contract: OptionContract
+    lots: number
+    limitPricePaise: number
+    positionId?: string
+  },
+): SimulationControllerState {
+  if (!state.optionsAccount) {
+    throw new Error('Options are not enabled for this simulation controller')
+  }
+  if (!request.orderId.trim()) throw new Error('Option order ID is required')
+  if ((state.optionOrders ?? []).some((order) => order.id === request.orderId)) {
+    throw new Error('Option order ID already exists')
+  }
+  if (!Number.isSafeInteger(request.lots) || request.lots <= 0) {
+    throw new Error('Lots must be a positive safe integer')
+  }
+  if (!Number.isSafeInteger(request.limitPricePaise) || request.limitPricePaise <= 0) {
+    throw new Error('Limit premium must be a positive safe integer')
+  }
+  if (!state.game.stocks.some((stock) => stock.id === request.contract.underlyingStockId)) {
+    throw new Error(`Underlying stock not found: ${String(request.contract.underlyingStockId)}`)
+  }
+  const current = getControllerOptionQuote(state, request.contract)
+  if (current.status !== 'active') throw new Error('Expired option contracts cannot be ordered')
+  const quantity = request.lots * request.contract.lotSize
+  if (!Number.isSafeInteger(quantity)) throw new Error('Option order quantity exceeds safe integer limits')
+
+  let optionsAccount = state.optionsAccount
+  const reservations = { ...(state.reservedOptionCashByOrder ?? {}) }
+  const marginReservations = { ...(state.reservedOptionMarginByOrder ?? {}) }
+  if (request.side === 'buy') {
+    const reserveAmount = quantity * request.limitPricePaise
+    if (!Number.isSafeInteger(reserveAmount)) throw new Error('Option order value exceeds safe integer limits')
+    optionsAccount = { ...optionsAccount, wallet: reserveCash(optionsAccount.wallet, reserveAmount) }
+    reservations[request.orderId] = reserveAmount
+  } else if (request.side === 'sell') {
+    if (!request.positionId) throw new Error('A position ID is required for an option SELL order')
+    const target = optionsAccount.optionPositions.find((position) =>
+      position.positionId === request.positionId && position.status === 'open' && position.side === 'long'
+      && position.contract.id === request.contract.id)
+    if (!target) throw new Error('Open long option position not found')
+    const alreadyReserved = (state.optionOrders ?? []).filter((order) =>
+      order.status === 'pending' && order.side === 'sell' && order.positionId === request.positionId)
+      .reduce((total, order) => total + order.lots, 0)
+    if (alreadyReserved + request.lots > target.lots) {
+      throw new Error('Insufficient unreserved long option lots')
+    }
+  } else {
+    const marginAmount = getControllerShortOrderMargin(
+      state, request.contract, request.lots, request.orderId, request.positionId,
+    )
+    optionsAccount = { ...optionsAccount, wallet: reserveCash(optionsAccount.wallet, marginAmount) }
+    marginReservations[request.orderId] = marginAmount
+  }
+
+  const order: ControllerOptionOrder = {
+    id: request.orderId,
+    side: request.side,
+    contract: request.contract,
+    lots: request.lots,
+    limitPricePaise: request.limitPricePaise,
+    ...(request.positionId ? { positionId: request.positionId } : {}),
+    createdAt: state.game.tick,
+    status: 'pending',
+  }
+  return {
+    ...state,
+    optionsAccount,
+    tradingAccount: optionsAccount,
+    optionOrders: [...(state.optionOrders ?? []), order],
+    reservedOptionCashByOrder: reservations,
+    reservedOptionMarginByOrder: marginReservations,
+  }
+}
+
+/** Cancel a pending option limit order and release any reserved BUY premium. */
+export function cancelControllerOptionOrder(
+  state: SimulationControllerState,
+  orderId: string,
+): SimulationControllerState {
+  const orders = state.optionOrders ?? []
+  const target = orders.find((order) => order.id === orderId)
+  if (!target) throw new Error('Option order not found')
+  if (target.status !== 'pending') throw new Error('Only pending option orders can be cancelled')
+  const reservations = { ...(state.reservedOptionCashByOrder ?? {}) }
+  const marginReservations = { ...(state.reservedOptionMarginByOrder ?? {}) }
+  let optionsAccount = state.optionsAccount
+  const reserved = reservations[orderId] ?? 0
+  const reservedMargin = marginReservations[orderId] ?? 0
+  if (reserved > 0 && optionsAccount) {
+    optionsAccount = { ...optionsAccount, wallet: releaseReservedCash(optionsAccount.wallet, reserved) }
+    delete reservations[orderId]
+  }
+  if (reservedMargin > 0 && optionsAccount) {
+    optionsAccount = { ...optionsAccount, wallet: releaseReservedCash(optionsAccount.wallet, reservedMargin) }
+    delete marginReservations[orderId]
+  }
+  return {
+    ...state,
+    ...(optionsAccount ? { optionsAccount, tradingAccount: optionsAccount } : {}),
+    optionOrders: orders.map((order) => order.id === orderId ? { ...order, status: 'cancelled' } : order),
+    reservedOptionCashByOrder: reservations,
+    reservedOptionMarginByOrder: marginReservations,
+  }
+}
+
+function processControllerOptionOrders(
+  state: SimulationControllerState,
+): SimulationControllerState {
+  if (!state.optionsAccount || !(state.optionOrders ?? []).some((order) => order.status === 'pending')) return state
+  let working = state
+  for (const order of state.optionOrders ?? []) {
+    if (order.status !== 'pending' || state.game.tick < order.createdAt) continue
+    const quote = getControllerOptionQuote(working, order.contract)
+    if (quote.status !== 'active') {
+      const reservations = { ...(working.reservedOptionCashByOrder ?? {}) }
+      const reserved = reservations[order.id] ?? 0
+      const marginReservations = { ...(working.reservedOptionMarginByOrder ?? {}) }
+      const reservedMargin = marginReservations[order.id] ?? 0
+      let account = working.optionsAccount!
+      if (reserved > 0) account = { ...account, wallet: releaseReservedCash(account.wallet, reserved) }
+      if (reservedMargin > 0) account = { ...account, wallet: releaseReservedCash(account.wallet, reservedMargin) }
+      delete reservations[order.id]
+      delete marginReservations[order.id]
+      working = {
+        ...working,
+        optionsAccount: account,
+        tradingAccount: account,
+        reservedOptionCashByOrder: reservations,
+        reservedOptionMarginByOrder: marginReservations,
+        optionOrders: (working.optionOrders ?? []).map((item) => item.id === order.id
+          ? { ...item, status: 'cancelled', rejectionReason: 'Contract expired before execution' } : item),
+      }
+      continue
+    }
+    const executable = order.side === 'buy'
+      ? quote.premiumPaise <= order.limitPricePaise
+      : quote.premiumPaise >= order.limitPricePaise
+    if (!executable) continue
+
+    const reserved = (working.reservedOptionCashByOrder ?? {})[order.id] ?? 0
+    let account = working.optionsAccount!
+    const marginReservations = { ...(working.reservedOptionMarginByOrder ?? {}) }
+    const reservedMargin = marginReservations[order.id] ?? 0
+    const cashReservationsBeforeFill = { ...(working.reservedOptionCashByOrder ?? {}) }
+    const marginReservationsBeforeFill = { ...(working.reservedOptionMarginByOrder ?? {}) }
+    if (order.side === 'buy') {
+      if (reserved <= 0) throw new Error(`Option BUY reservation missing: ${order.id}`)
+      account = { ...account, wallet: releaseReservedCash(account.wallet, reserved) }
+      delete cashReservationsBeforeFill[order.id]
+      working = {
+        ...working, optionsAccount: account, tradingAccount: account,
+        reservedOptionCashByOrder: cashReservationsBeforeFill,
+      }
+    } else if (order.side === 'short') {
+      if (reservedMargin <= 0) throw new Error(`Option short-order margin reservation missing: ${order.id}`)
+      account = { ...account, wallet: releaseReservedCash(account.wallet, reservedMargin) }
+      delete marginReservationsBeforeFill[order.id]
+      working = {
+        ...working, optionsAccount: account, tradingAccount: account,
+        reservedOptionMarginByOrder: marginReservationsBeforeFill,
+      }
+    }
+    try {
+      const filled = placeControllerOptionTrade(working, {
+        tradeId: `${order.id}:fill`,
+        action: order.side === 'buy' ? 'open-long' : order.side === 'sell' ? 'close-long' : 'open-short',
+        contract: order.contract,
+        lots: order.lots,
+        ...(order.positionId ? { positionId: order.positionId } : {}),
+      })
+      const reservations = { ...(filled.reservedOptionCashByOrder ?? {}) }
+      const filledMarginReservations = { ...(filled.reservedOptionMarginByOrder ?? {}) }
+      delete reservations[order.id]
+      delete filledMarginReservations[order.id]
+      working = {
+        ...filled,
+        reservedOptionCashByOrder: reservations,
+        reservedOptionMarginByOrder: filledMarginReservations,
+        optionOrders: (filled.optionOrders ?? []).map((item) => item.id === order.id
+          ? { ...item, status: 'filled', filledAt: filled.game.tick, fillPricePaise: quote.premiumPaise } : item),
+      }
+    } catch (error) {
+      // A failed execution is terminal and its cash lock is returned.
+      const currentAccount = working.optionsAccount!
+      const currentReserved = (working.reservedOptionCashByOrder ?? {})[order.id] ?? 0
+      const currentReservedMargin = (working.reservedOptionMarginByOrder ?? {})[order.id] ?? 0
+      let released = currentAccount
+      if (currentReserved > 0) released = { ...released, wallet: releaseReservedCash(released.wallet, currentReserved) }
+      if (currentReservedMargin > 0) released = { ...released, wallet: releaseReservedCash(released.wallet, currentReservedMargin) }
+      const reservations = { ...(working.reservedOptionCashByOrder ?? {}) }
+      const marginReservationsOnReject = { ...(working.reservedOptionMarginByOrder ?? {}) }
+      delete reservations[order.id]
+      delete marginReservationsOnReject[order.id]
+      working = {
+        ...working,
+        optionsAccount: released,
+        tradingAccount: released,
+        reservedOptionCashByOrder: reservations,
+        reservedOptionMarginByOrder: marginReservationsOnReject,
+        optionOrders: (working.optionOrders ?? []).map((item) => item.id === order.id
+          ? { ...item, status: 'rejected', rejectionReason: error instanceof Error ? error.message : 'Execution failed' } : item),
+      }
+    }
+  }
+  return working
+}
+
 export function playSimulation(state: SimulationControllerState): SimulationControllerState {
   if (state.isPlaying) return state
   return { ...state, isPlaying: true }
@@ -558,6 +865,9 @@ export function advanceControllerByMinutes(
   let history = state.history
   let tradingAccount = state.tradingAccount
   let optionsAccount = state.optionsAccount
+  let optionOrders = state.optionOrders
+  let reservedOptionCashByOrder = state.reservedOptionCashByOrder
+  let reservedOptionMarginByOrder = state.reservedOptionMarginByOrder
   const optionsConfig = state.optionsConfig ?? DEFAULT_CONTROLLER_OPTIONS_CONFIG
 
   for (let i = 0; i < minutes; i++) {
@@ -598,12 +908,28 @@ export function advanceControllerByMinutes(
       }
       optionsAccount = processControllerOptions(optionsAccount, game, game.tick, optionsConfig)
       tradingAccount = optionsAccount
+      if (marketPhase(processedTick, game.calendarSeed) === 'open') {
+        const orderState = processControllerOptionOrders({
+          ...state,
+          game,
+          tradingAccount,
+          optionsAccount,
+          optionOrders,
+          reservedOptionCashByOrder,
+          reservedOptionMarginByOrder,
+        })
+        optionsAccount = orderState.optionsAccount
+        tradingAccount = orderState.tradingAccount
+        optionOrders = orderState.optionOrders
+        reservedOptionCashByOrder = orderState.reservedOptionCashByOrder
+        reservedOptionMarginByOrder = orderState.reservedOptionMarginByOrder
+      }
     }
 
     history = recordMarketSnapshot(history, game, processedTick)
   }
 
-  return { ...state, game, history, tradingAccount, optionsAccount }
+  return { ...state, game, history, tradingAccount, optionsAccount, optionOrders, reservedOptionCashByOrder, reservedOptionMarginByOrder }
 }
 
 export function advanceSimulationFrame(state: SimulationControllerState): SimulationControllerState {
