@@ -139,3 +139,93 @@ describe('controller options integration', () => {
     expect(next.optionsAccount?.portfolio.holdings[String(stock.id)].quantity).toBe(1)
   })
 })
+
+describe('controller option trade APIs', () => {
+  it('opens and closes a long option using the current simulated premium', async () => {
+    const { placeControllerOptionTrade } = await import('../src/engine/controller')
+    const game = createInitialGameState('controller-option-long-api')
+    const stock = game.stocks[0]
+    const spotPaise = Math.round(game.quotes.find((item) => item.stockId === stock.id)!.price * 100)
+    const contract = contractFor(
+      stock.id,
+      tickToParts(game.tick).dayIndex + 2,
+      spotPaise,
+      'CE',
+    )
+    const enabled = enableControllerOptions(createSimulationController(game))
+    const opened = placeControllerOptionTrade(enabled, {
+      tradeId: 'controller-long-open',
+      action: 'open-long',
+      contract,
+      lots: 1,
+    })
+    const positionId = 'option-position:controller-long-open'
+    const position = opened.optionsAccount!.optionPositions.find((item) => item.positionId === positionId)!
+    expect(position.status).toBe('open')
+    expect(position.side).toBe('long')
+    expect(opened.optionsAccount!.optionTradeLedger).toHaveLength(1)
+    expect(opened.tradingAccount.wallet).toEqual(opened.optionsAccount!.wallet)
+
+    const closed = placeControllerOptionTrade(opened, {
+      tradeId: 'controller-long-close',
+      action: 'close-long',
+      contract,
+      lots: 1,
+      positionId,
+    })
+    expect(closed.optionsAccount!.optionPositions.find((item) => item.positionId === positionId)!.status).toBe('closed')
+    expect(closed.optionsAccount!.optionTradeLedger).toHaveLength(2)
+    expect(closed.optionsAccount!.optionTradeLedger[1].realisedPnlPaise).toBeDefined()
+  })
+
+  it('opens and closes a short option while reserving and releasing margin', async () => {
+    const { placeControllerOptionTrade } = await import('../src/engine/controller')
+    const game = createInitialGameState('controller-option-short-api')
+    const stock = game.stocks[0]
+    const spotPaise = Math.round(game.quotes.find((item) => item.stockId === stock.id)!.price * 100)
+    const contract = contractFor(
+      stock.id,
+      tickToParts(game.tick).dayIndex + 2,
+      spotPaise,
+      'PE',
+    )
+    const enabled = enableControllerOptions(createSimulationController(game))
+    const opened = placeControllerOptionTrade(enabled, {
+      tradeId: 'controller-short-open',
+      action: 'open-short',
+      contract,
+      lots: 1,
+    })
+    const positionId = 'option-position:controller-short-open'
+    const openedPosition = opened.optionsAccount!.optionPositions.find((item) => item.positionId === positionId)!
+    expect(openedPosition.side).toBe('short')
+    expect(openedPosition.marginReservedPaise).toBeGreaterThan(0)
+    expect(opened.optionsAccount!.wallet.reservedCashPaise).toBeGreaterThan(0)
+
+    const closed = placeControllerOptionTrade(opened, {
+      tradeId: 'controller-short-close',
+      action: 'close-short',
+      contract,
+      lots: 1,
+      positionId,
+    })
+    expect(closed.optionsAccount!.optionPositions.find((item) => item.positionId === positionId)!.status).toBe('closed')
+    expect(closed.optionsAccount!.wallet.reservedCashPaise).toBe(0)
+    expect(closed.optionsAccount!.optionTradeLedger).toHaveLength(2)
+  })
+
+  it('rejects option trades when options have not been enabled', async () => {
+    const { placeControllerOptionTrade } = await import('../src/engine/controller')
+    const game = createInitialGameState('controller-option-api-disabled')
+    const stock = game.stocks[0]
+    const spotPaise = Math.round(game.quotes.find((item) => item.stockId === stock.id)!.price * 100)
+    const contract = contractFor(stock.id, tickToParts(game.tick).dayIndex + 2, spotPaise)
+    const controller = createSimulationController(game)
+    expect(() => placeControllerOptionTrade(controller, {
+      tradeId: 'disabled-option-trade',
+      action: 'open-long',
+      contract,
+      lots: 1,
+    })).toThrow('Options are not enabled')
+  })
+})

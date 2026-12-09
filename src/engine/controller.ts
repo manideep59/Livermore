@@ -36,9 +36,12 @@ import {
   processOptionsForcedSquareOff,
   type SquareOffManagedAccount,
 } from './trading/optionsSquareOff'
-import type { OptionsRiskConfig, UnderlyingRiskMarket } from './trading/optionsRisk'
-import type { OptionPositionMark } from './trading/optionsMargin'
+import { calculateOptionsRisk, type OptionsRiskConfig, type RiskPosition, type UnderlyingRiskMarket } from './trading/optionsRisk'
+import { revalueOptionsMargin, type OptionPositionMark } from './trading/optionsMargin'
 import { priceOptionContract } from './options/market'
+import type { OptionContract } from './options/contracts'
+import { executeOptionTrade, type OptionTradeAction } from './trading/optionsTrading'
+import { releaseReservedCash } from './trading/wallet'
 import type { OptionSettlementStyle } from './options/settlement'
 
 export type SimulationSpeed = 1 | 5 | 20 | 100
@@ -56,6 +59,15 @@ export interface ControllerOptionsConfig {
 
 export const DEFAULT_CONTROLLER_OPTIONS_CONFIG: ControllerOptionsConfig = {
   riskFreeRate: 0.06,
+}
+
+export interface ControllerOptionTradeRequest {
+  tradeId: string
+  action: OptionTradeAction
+  contract: OptionContract
+  lots: number
+  /** Required for close-long/close-short. */
+  positionId?: string
 }
 
 export interface SimulationControllerState {
@@ -237,6 +249,170 @@ export function cancelControllerAutomationRule(
   return { ...state, ...syncTradingAccount(state, tradingAccount) }
 }
 
+/** Build a theoretical execution quote from the current simulated market. */
+function getControllerOptionQuote(
+  state: SimulationControllerState,
+  contract: OptionContract,
+): { premiumPaise: number; status: 'active' | 'expired' } {
+  const stock = state.game.stocks.find((item) => item.id === contract.underlyingStockId)
+  const quote = state.game.quotes.find((item) => item.stockId === contract.underlyingStockId)
+  if (!stock || !quote) {
+    throw new Error(`Underlying stock not found: ${String(contract.underlyingStockId)}`)
+  }
+  const config = state.optionsConfig ?? DEFAULT_CONTROLLER_OPTIONS_CONFIG
+  const marketQuote = priceOptionContract(contract, {
+    underlyingPricePaise: rupeesToPaise(quote.price),
+    annualizedVolatility: stock.annualVol,
+    riskFreeRate: config.riskFreeRate,
+  }, state.game.tick)
+  if (marketQuote.status !== 'active') {
+    return { premiumPaise: 0, status: 'expired' }
+  }
+  return {
+    premiumPaise: Math.max(1, Math.round(marketQuote.valuation.theoretical.theoreticalPricePaise)),
+    status: 'active',
+  }
+}
+
+/**
+ * Execute an option trade at the current simulated theoretical premium.
+ * Options must first be enabled with enableControllerOptions(). Short opening
+ * margin is estimated from the whole post-trade portfolio and then revalued.
+ */
+export function placeControllerOptionTrade(
+  state: SimulationControllerState,
+  request: ControllerOptionTradeRequest,
+): SimulationControllerState {
+  if (!state.optionsAccount) {
+    throw new Error('Options are not enabled for this simulation controller')
+  }
+  const config = state.optionsConfig ?? DEFAULT_CONTROLLER_OPTIONS_CONFIG
+  const account = state.optionsAccount
+  const quote = getControllerOptionQuote(state, request.contract)
+  const executionQuote = {
+    contractId: request.contract.id,
+    premiumPaise: quote.premiumPaise,
+    observedAtTick: state.game.tick,
+    status: quote.status,
+  } as const
+
+  let workingAccount: OptionsTradingAccount = account
+  if (request.action === 'close-short') {
+    const target = account.optionPositions.find((item) => item.positionId === request.positionId)
+    if (!target || target.status !== 'open' || target.side !== 'short') {
+      throw new Error(`Open short option position not found: ${String(request.positionId)}`)
+    }
+    // Make this position's reserved margin available for its buyback. The
+    // trade engine otherwise checks available cash before releasing margin.
+    const releaseAmount = target.marginReservedPaise ?? 0
+    const wallet = releaseAmount > 0
+      ? releaseReservedCash(account.wallet, releaseAmount)
+      : account.wallet
+    workingAccount = {
+      ...account,
+      wallet,
+      optionPositions: account.optionPositions.map((position) =>
+        position.positionId === target.positionId
+          ? { ...position, marginReservedPaise: 0 }
+          : position,
+      ),
+    }
+  }
+
+  let marginRequiredPaise: number | undefined
+  if (request.action === 'open-short') {
+    const open = workingAccount.optionPositions.filter((position) => position.status === 'open')
+    const { markets } = getUnderlyingData(state.game, workingAccount, config.riskFreeRate)
+    if (!markets.some((market) => market.underlyingStockId === request.contract.underlyingStockId)) {
+      const stock = state.game.stocks.find((item) => item.id === request.contract.underlyingStockId)
+      const underlyingQuote = state.game.quotes.find((item) => item.stockId === request.contract.underlyingStockId)
+      if (!stock || !underlyingQuote) throw new Error(`Underlying stock not found: ${String(request.contract.underlyingStockId)}`)
+      markets.push({
+        underlyingStockId: stock.id,
+        spotPricePaise: rupeesToPaise(underlyingQuote.price),
+        annualVolatility: stock.annualVol,
+        riskFreeRate: config.riskFreeRate,
+      })
+    }
+    const marks: OptionPositionMark[] = open.map((position) => {
+      const current = getControllerOptionQuote(state, position.contract)
+      if (current.status !== 'active') throw new Error(`Option position is expired: ${position.positionId}`)
+      return { positionId: position.positionId, markPremiumPaise: current.premiumPaise }
+    })
+    const mergePositionId = request.positionId
+      ?? `option-position:${request.tradeId}`
+    const mergeTarget = open.find((position) => position.positionId === mergePositionId)
+    if (mergeTarget && (mergeTarget.side !== 'short' || mergeTarget.contract.id !== request.contract.id)) {
+      throw new Error('An existing position must be an open short on the same contract')
+    }
+    const candidate: RiskPosition = {
+      positionId: mergePositionId,
+      contract: request.contract,
+      side: 'short',
+      lots: request.lots + (mergeTarget?.lots ?? 0),
+      markPremiumPaise: quote.premiumPaise,
+    }
+    const existingRiskPositions = open
+      .filter((position) => position.positionId !== mergePositionId)
+      .map((position) => ({
+        positionId: position.positionId,
+        contract: position.contract,
+        side: position.side,
+        lots: position.lots,
+        markPremiumPaise: marks.find((mark) => mark.positionId === position.positionId)!.markPremiumPaise,
+      }))
+    const risk = calculateOptionsRisk(
+      [...existingRiskPositions, candidate],
+      markets,
+      state.game.tick,
+      config.riskConfig,
+    )
+    const alreadyReserved = open
+      .filter((position) => position.side === 'short')
+      .reduce((sum, position) => sum + (position.marginReservedPaise ?? 0), 0)
+    if (!Number.isSafeInteger(alreadyReserved)) throw new Error('Existing option margin exceeds safe integer limits')
+    // The execution engine requires a positive incremental reservation. A
+    // one-paise provisional reserve is reconciled immediately after execution.
+    marginRequiredPaise = Math.max(1, risk.totalMarginRequiredPaise - alreadyReserved)
+  }
+
+  const result = executeOptionTrade(workingAccount, {
+    tradeId: request.tradeId,
+    action: request.action,
+    contract: request.contract,
+    lots: request.lots,
+    executedAtTick: state.game.tick,
+    quote: executionQuote,
+    marginRequiredPaise,
+    positionId: request.positionId,
+  })
+
+  const openPositions = result.account.optionPositions.filter((position) => position.status === 'open')
+  let finalAccount: SquareOffManagedAccount = {
+    ...account,
+    ...result.account,
+    marginEvents: account.marginEvents,
+    lastMarginStatus: account.lastMarginStatus,
+    forcedSquareOffEvents: account.forcedSquareOffEvents,
+  }
+  if (openPositions.some((position) => position.side === 'short')) {
+    const { markets } = getUnderlyingData(state.game, finalAccount, config.riskFreeRate)
+    const marks: OptionPositionMark[] = openPositions.map((position) => {
+      const current = getControllerOptionQuote(state, position.contract)
+      if (current.status !== 'active') throw new Error(`Option position is expired: ${position.positionId}`)
+      return { positionId: position.positionId, markPremiumPaise: current.premiumPaise }
+    })
+    const margin = revalueOptionsMargin(finalAccount, marks, markets, state.game.tick, config.riskConfig)
+    finalAccount = { ...finalAccount, ...margin.account }
+  }
+
+  return {
+    ...state,
+    optionsAccount: finalAccount,
+    tradingAccount: finalAccount,
+  }
+}
+
 export function playSimulation(state: SimulationControllerState): SimulationControllerState {
   if (state.isPlaying) return state
   return { ...state, isPlaying: true }
@@ -261,6 +437,7 @@ export function setSimulationSpeed(
 function getUnderlyingData(
   game: GameState,
   account: OptionsTradingAccount,
+  riskFreeRate = 0.06,
 ): { prices: UnderlyingSettlementPrice[]; markets: UnderlyingRiskMarket[] } {
   const openPositions = account.optionPositions.filter((position) => position.status === 'open')
   const neededIds = new Set(openPositions.map((position) => position.contract.underlyingStockId))
@@ -281,7 +458,7 @@ function getUnderlyingData(
       underlyingStockId,
       spotPricePaise: rupeesToPaise(quote.price),
       annualVolatility: stock.annualVol,
-      riskFreeRate: 0.06,
+      riskFreeRate,
     }
   })
   return { prices, markets }
