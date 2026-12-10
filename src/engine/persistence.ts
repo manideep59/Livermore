@@ -10,6 +10,7 @@ import type { SimulationControllerState } from './controller'
 import { assertControllerOptionOrderIntegrity } from './controller'
 import { assertValidWallet } from './trading/wallet'
 import { assertValidPortfolio } from './trading/portfolio'
+import { migrateControllerSnapshot, type SnapshotMigrationRegistry } from './snapshotMigrations'
 
 export const CONTROLLER_SNAPSHOT_VERSION = 1
 
@@ -262,6 +263,7 @@ export function serializeSimulationControllerState(
 /** Parse, version-check and validate a saved controller snapshot. */
 export function restoreSimulationControllerState(
   serialized: string,
+  migrations: SnapshotMigrationRegistry = {},
 ): SimulationControllerState {
   if (typeof serialized !== 'string' || serialized.length === 0) {
     throw new TypeError('Serialized controller snapshot must be a non-empty string')
@@ -272,9 +274,8 @@ export function restoreSimulationControllerState(
   } catch {
     throw new SyntaxError('Serialized controller snapshot is not valid JSON')
   }
-  if (!isRecord(parsed) || parsed.snapshotVersion !== CONTROLLER_SNAPSHOT_VERSION) {
-    throw new Error(`Unsupported controller snapshot version: ${String(isRecord(parsed) ? parsed.snapshotVersion : undefined)}`)
-  }
-  assertValidSimulationControllerState(parsed.state)
-  return parsed.state
+  const migrated = migrateControllerSnapshot(parsed, CONTROLLER_SNAPSHOT_VERSION, migrations)
+  if (!isRecord(migrated)) throw new TypeError('Controller snapshot must be an object')
+  assertValidSimulationControllerState(migrated.state)
+  return migrated.state
 }
