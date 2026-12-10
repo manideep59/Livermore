@@ -224,3 +224,72 @@
   .terminal-instrument { align-items:flex-start; flex-direction:column; }
   .instrument-price { align-items:flex-start; }
 }
+
+
+/* Options trading terminal */
+.options-terminal { display:flex; flex-direction:column; gap:18px; }
+.options-summary-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; }
+.options-toolbar { display:grid; grid-template-columns:minmax(180px,1fr) minmax(180px,1fr) minmax(200px,1fr); gap:14px; align-items:end; padding:15px; }
+.options-toolbar label,.option-ticket label,.strategy-builder-controls label { display:flex; flex-direction:column; gap:7px; color:#A8B3C7; font-size:11px; }
+.options-toolbar select,.option-ticket select,.option-ticket input,.strategy-builder select { width:100%; min-width:0; border:1px solid rgba(168,179,199,.2); border-radius:8px; background:#0B132B; color:#E8EEF5; padding:10px 11px; font:inherit; }
+.options-underlying-price { display:flex; flex-direction:column; gap:4px; }
+.options-underlying-price strong { color:#E8EEF5; font-size:20px; }
+.options-main-grid { display:grid; grid-template-columns:minmax(0,1.65fr) minmax(280px,.8fr); gap:14px; align-items:start; }
+.options-chain-panel,.option-ticket,.options-underlying-chart,.options-account-panel { padding:15px; min-width:0; }
+.options-chain-wrap { overflow:auto; max-width:100%; }
+.options-chain-table { width:100%; border-collapse:collapse; min-width:680px; font-size:11px; font-variant-numeric:tabular-nums; }
+.options-chain-table th { color:#A8B3C7; font-size:10px; letter-spacing:.04em; font-weight:650; padding:9px 7px; border-bottom:1px solid rgba(168,179,199,.16); text-align:right; white-space:nowrap; }
+.options-chain-table th:first-child,.options-chain-table th:nth-child(5) { text-align:center; }
+.options-chain-table td { padding:7px; border-bottom:1px solid rgba(168,179,199,.09); text-align:right; white-space:nowrap; color:#DCE5EF; }
+.options-chain-table .strike-col { text-align:center; }
+.options-chain-table .atm-row { background:rgba(91,192,190,.08); }
+.options-chain-table .atm-row td { color:#5BC0BE; }
+.strike-select,.chain-price-button { border:0; padding:3px 5px; background:transparent; color:inherit; font:inherit; cursor:pointer; border-radius:5px; }
+.strike-select:hover,.chain-price-button:hover { background:rgba(91,192,190,.13); color:#5BC0BE; }
+.strike-select small { display:block; color:#5BC0BE; font-size:9px; }
+.options-disclaimer { line-height:1.55; margin:10px 0 0; }
+.option-ticket { display:flex; flex-direction:column; gap:12px; }
+.ticket-contract { display:flex; flex-direction:column; gap:5px; padding:13px; border-radius:10px; background:rgba(11,19,43,.7); border:1px solid rgba(91,192,190,.18); }
+.ticket-contract strong { color:#E8EEF5; font-size:25px; font-variant-numeric:tabular-nums; }
+.ticket-contract small { color:#A8B3C7; font-size:10px; }
+.ticket-two-cols { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+.ticket-estimate { display:flex; flex-direction:column; gap:4px; padding:11px; border-radius:8px; background:rgba(168,179,199,.06); }
+.ticket-estimate span,.ticket-estimate small { color:#A8B3C7; font-size:10px; }
+.ticket-estimate b { color:#E8EEF5; font-size:17px; }
+.full-width { width:100%; }
+.notice-message,.error-message { padding:9px; border-radius:7px; font-size:11px; line-height:1.45; overflow-wrap:anywhere; }
+.notice-message { color:#35D07F; background:rgba(53,208,127,.1); }
+.error-message { color:#FF647C; background:rgba(255,100,124,.1); }
+.options-underlying-chart { min-height:320px; }
+.options-account-panel .panel-heading { align-items:center; flex-wrap:wrap; }
+.options-tabs { display:flex; gap:5px; flex-wrap:wrap; }
+.options-tabs button { border:1px solid rgba(168,179,199,.16); border-radius:7px; padding:7px 10px; background:transparent; color:#A8B3C7; font-size:11px; cursor:pointer; }
+.options-tabs button.active { background:rgba(91,192,190,.13); color:#5BC0BE; border-color:rgba(91,192,190,.35); }
+.strategy-builder { display:flex; flex-direction:column; gap:14px; padding-top:12px; }
+.strategy-builder-controls { display:grid; grid-template-columns:minmax(180px,260px) 1fr; gap:14px; align-items:end; }
+.strategy-builder-controls p { margin:0 0 10px; }
+.strategy-legs { display:flex; flex-wrap:wrap; gap:7px; }
+.strategy-leg { border:1px solid rgba(91,192,190,.2); border-radius:7px; background:rgba(91,192,190,.07); color:#DCE5EF; padding:7px 9px; font-size:10px; }
+.strategy-payoff svg { display:block; width:100%; max-height:260px; overflow:visible; background:rgba(11,19,43,.38); border-radius:9px; }
+.strategy-payoff-meta { display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap; color:#A8B3C7; font-size:11px; margin-top:9px; }
+@media (max-width:1050px) {
+  .options-main-grid { grid-template-columns:minmax(0,1fr); }
+  .options-summary-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+}
+@media (max-width:680px) {
+  .options-toolbar { grid-template-columns:minmax(0,1fr); }
+  .strategy-builder-controls { grid-template-columns:minmax(0,1fr); }
+  .options-summary-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .options-tabs { width:100%; }
+  .options-tabs button { flex:1; }
+}
+
+.option-order-editor { display:flex; flex-direction:column; gap:10px; padding:13px; margin-top:12px; border:1px solid rgba(91,192,190,.2); border-radius:9px; background:rgba(91,192,190,.05); }
+.option-order-editor b { color:#E8EEF5; font-size:12px; }
+.option-order-editor label { display:flex; flex-direction:column; gap:6px; color:#A8B3C7; font-size:10px; }
+.option-order-editor input { width:100%; min-width:0; border:1px solid rgba(168,179,199,.2); border-radius:8px; background:#0B132B; color:#E8EEF5; padding:9px; }
+.options-editor-actions { display:flex; justify-content:flex-end; gap:8px; }
+
+.option-greeks-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:7px; }
+.option-greeks-grid span { display:flex; justify-content:space-between; gap:8px; padding:7px 8px; border-radius:6px; background:rgba(168,179,199,.06); color:#A8B3C7; font-size:10px; }
+.option-greeks-grid b { color:#E8EEF5; font-variant-numeric:tabular-nums; }
