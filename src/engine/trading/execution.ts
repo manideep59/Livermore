@@ -1,4 +1,5 @@
 import type { StockId } from '../market/candles'
+import { executeAgainstDepth, type MarketDepthSnapshot } from '../market/depth'
 import type {
   Order,
   OrderSide,
@@ -39,6 +40,8 @@ export interface ExecutionQuote {
   stockId: StockId
   pricePaise: number
   maxBuyPricePaise?: number
+  minSellPricePaise?: number
+  depth?: MarketDepthSnapshot
 }
 
 export interface TradingAccount {
@@ -106,7 +109,7 @@ function getReservedShares(
     if (
       order.stockId === stockId &&
       order.side === 'sell' &&
-      order.status === 'pending'
+      (order.status === 'pending' || order.status === 'partially-filled')
     ) {
       return total + (account.reservedSharesByOrder[order.id] ?? 0)
     }
@@ -365,16 +368,16 @@ export function placeTradingOrder(
   }
 
   let nextWallet = account.wallet
+  let reservationPricePaise: number | undefined
   const nextReservedCash = { ...account.reservedCashByOrder }
   const nextReservedShares = { ...account.reservedSharesByOrder }
 
   if (request.side === 'buy') {
-    const reservationPrice =
-      request.type === 'limit'
-        ? request.limitPricePaise!
-        : currentQuote.maxBuyPricePaise ?? currentQuote.pricePaise
+    reservationPricePaise = request.type === 'limit'
+      ? request.limitPricePaise!
+      : currentQuote.maxBuyPricePaise ?? currentQuote.pricePaise
 
-    const reservation = reservationPrice * request.quantity
+    const reservation = reservationPricePaise * request.quantity
 
     if (!Number.isSafeInteger(reservation)) {
       throw new Error('Order value exceeds the safe integer range')
@@ -407,8 +410,12 @@ export function placeTradingOrder(
     ...(request.limitPricePaise !== undefined
       ? { limitPricePaise: request.limitPricePaise }
       : {}),
+    ...(reservationPricePaise !== undefined ? { reservationPricePaise } : {}),
     createdAt: tick,
     status: 'pending',
+    filledQuantity: 0,
+    remainingQuantity: request.quantity,
+    filledNotionalPaise: 0,
   }
 
   return {
@@ -430,8 +437,8 @@ export function cancelTradingOrder(
     throw new Error('Order not found')
   }
 
-  if (order.status !== 'pending') {
-    throw new Error('Only pending orders can be cancelled')
+  if (order.status !== 'pending' && order.status !== 'partially-filled') {
+    throw new Error('Only open orders can be cancelled')
   }
 
   let nextWallet = account.wallet
@@ -460,125 +467,154 @@ export function cancelTradingOrder(
   }
 }
 
-function canExecute(order: Order, pricePaise: number): boolean {
-  if (order.type === 'market') {
-    return true
-  }
-
-  if (order.limitPricePaise === undefined) {
-    return false
-  }
-
-  if (order.side === 'buy') {
-    return pricePaise <= order.limitPricePaise
-  }
-
-  return pricePaise >= order.limitPricePaise
-}
-
 export function processTradingOrders(
   account: TradingAccount,
   quotes: ExecutionQuote[],
   tick: number,
 ): ExecutionResult {
-  const quoteMap = new Map(
-    quotes.map((quote) => [keyOf(quote.stockId), quote]),
-  )
-
+  if (!Number.isSafeInteger(tick) || tick < 0) throw new Error('Invalid execution tick')
+  const quoteMap = new Map(quotes.map((quote) => [keyOf(quote.stockId), quote]))
   let nextAccount = account
   const fills: TradeFill[] = []
   const rejectedOrderIds: string[] = []
+  const remainingDepthByStock = new Map<string, MarketDepthSnapshot>()
+  const queuedOrders = [...account.orders].filter((item) => item.status === 'pending' || item.status === 'partially-filled').sort((a, b) => {
+    if (a.stockId !== b.stockId) return String(a.stockId).localeCompare(String(b.stockId))
+    if (a.side !== b.side) return a.createdAt - b.createdAt || a.id.localeCompare(b.id)
+    if (a.type !== b.type) return a.type === 'market' ? -1 : 1
+    if (a.type === 'limit' && b.type === 'limit' && a.limitPricePaise !== b.limitPricePaise) {
+      return a.side === 'buy' ? (b.limitPricePaise ?? 0) - (a.limitPricePaise ?? 0) : (a.limitPricePaise ?? 0) - (b.limitPricePaise ?? 0)
+    }
+    return a.createdAt - b.createdAt || a.id.localeCompare(b.id)
+  })
 
-  for (const order of account.orders) {
-    if (order.status !== 'pending' || tick < order.createdAt) {
+  for (const originalOrder of queuedOrders) {
+    const order = nextAccount.orders.find((item) => item.id === originalOrder.id) ?? originalOrder
+    if ((order.status !== 'pending' && order.status !== 'partially-filled') || tick < order.createdAt) continue
+    const quote = quoteMap.get(keyOf(order.stockId))
+    if (!quote) continue
+    assertPrice(quote.pricePaise)
+    const remainingBefore = order.remainingQuantity ?? (order.quantity - (order.filledQuantity ?? 0))
+    if (remainingBefore <= 0) continue
+
+    const depth = remainingDepthByStock.get(keyOf(order.stockId)) ?? quote.depth ?? {
+      stockId: Number(order.stockId), midPricePaise: quote.pricePaise, spreadPaise: 0,
+      bids: [{ pricePaise: quote.pricePaise, quantity: remainingBefore, orderCount: 1 }],
+      asks: [{ pricePaise: quote.pricePaise, quantity: remainingBefore, orderCount: 1 }],
+      generatedAtTick: tick, bidQuantity: remainingBefore, askQuantity: remainingBefore, imbalance: 0,
+    }
+    const limitPricePaise = order.side === 'buy'
+      ? quote.maxBuyPricePaise === undefined
+        ? (order.type === 'limit' ? order.limitPricePaise : undefined)
+        : Math.min(order.type === 'limit' ? order.limitPricePaise! : quote.maxBuyPricePaise, quote.maxBuyPricePaise)
+      : quote.minSellPricePaise === undefined
+        ? (order.type === 'limit' ? order.limitPricePaise : undefined)
+        : Math.max(order.type === 'limit' ? order.limitPricePaise! : quote.minSellPricePaise, quote.minSellPricePaise)
+    const execution = executeAgainstDepth({ depth, side: order.side, quantity: remainingBefore, limitPricePaise })
+    if (execution.filledQuantity <= 0) continue
+
+    const reservedCash = nextAccount.reservedCashByOrder[order.id] ?? 0
+    const reservedShares = nextAccount.reservedSharesByOrder[order.id] ?? 0
+    if (order.side === 'buy' && (reservedCash <= 0 || execution.notionalPaise > reservedCash)) {
+      nextAccount = cancelTradingOrder(nextAccount, order.id)
+      rejectedOrderIds.push(order.id)
+      continue
+    }
+    if (order.side === 'sell' && reservedShares < execution.filledQuantity) {
+      nextAccount = cancelTradingOrder(nextAccount, order.id)
+      rejectedOrderIds.push(order.id)
       continue
     }
 
-    const quote = quoteMap.get(keyOf(order.stockId))
-    if (!quote) continue
-
-    assertPrice(quote.pricePaise)
-    if (!canExecute(order, quote.pricePaise)) continue
-
-    const notionalPaise = quote.pricePaise * order.quantity
-    if (!Number.isSafeInteger(notionalPaise)) {
-      throw new Error('Trade value exceeds the safe integer range')
-    }
-
+    let working = nextAccount
+    const nextReservedCash = { ...working.reservedCashByOrder }
+    const nextReservedShares = { ...working.reservedSharesByOrder }
+    let nextWallet = working.wallet
     if (order.side === 'buy') {
-      const reserved = nextAccount.reservedCashByOrder[order.id] ?? 0
-      if (notionalPaise > reserved) {
-        nextAccount = cancelTradingOrder(nextAccount, order.id)
-        rejectedOrderIds.push(order.id)
-        continue
-      }
+      nextWallet = spendReservedCash(nextWallet, execution.notionalPaise)
+      const remainderReservation = reservedCash - execution.notionalPaise
+      const requiredRemainder = order.reservationPricePaise !== undefined
+        ? order.reservationPricePaise * (remainingBefore - execution.filledQuantity)
+        : remainderReservation
+      if (!Number.isSafeInteger(requiredRemainder)) throw new Error('Remaining BUY reservation exceeds safe integer limits')
+      const excessReservation = remainderReservation - requiredRemainder
+      if (excessReservation > 0) nextWallet = releaseReservedCash(nextWallet, excessReservation)
+      if (requiredRemainder > 0) nextReservedCash[order.id] = requiredRemainder
+      else delete nextReservedCash[order.id]
     } else {
-      const reserved = nextAccount.reservedSharesByOrder[order.id] ?? 0
-      if (reserved < order.quantity) {
-        nextAccount = cancelTradingOrder(nextAccount, order.id)
-        rejectedOrderIds.push(order.id)
-        continue
-      }
+      nextWallet = creditCash(nextWallet, execution.notionalPaise)
+      const remainingReservation = reservedShares - execution.filledQuantity
+      if (remainingReservation > 0) nextReservedShares[order.id] = remainingReservation
+      else delete nextReservedShares[order.id]
     }
 
-    const fill = {
-      id: `${order.id}:fill`,
-      orderId: order.id,
-      stockId: order.stockId,
-      side: order.side,
-      quantity: order.quantity,
-      pricePaise: quote.pricePaise,
-      notionalPaise,
-      executedAt: tick,
-    } as TradeFill
-
-    let nextWallet = nextAccount.wallet
-    let nextPortfolio = nextAccount.portfolio
-
-    if (order.side === 'buy') {
-      const reserved = nextAccount.reservedCashByOrder[order.id] ?? 0
-      const unusedReservation = reserved - notionalPaise
-      if (unusedReservation > 0) {
-        nextWallet = releaseReservedCash(nextWallet, unusedReservation)
+    let nextPortfolio = working.portfolio
+    const fillRecords: TradeFill[] = execution.fills.map((depthFill, index) => {
+      const fillId = `${order.id}:fill:${(working.ledger.filter((item) => item.orderId === order.id).length) + index + 1}`
+      const fill: TradeFill = {
+        orderId: order.id, fillId, stockId: order.stockId, side: order.side,
+        quantity: depthFill.quantity, pricePaise: depthFill.pricePaise,
+        notionalPaise: depthFill.notionalPaise, executedAt: tick,
+        referencePricePaise: depth.midPricePaise,
+        slippagePaise: Math.abs(depthFill.pricePaise - depth.midPricePaise),
       }
-      nextWallet = spendReservedCash(nextWallet, notionalPaise)
-    } else {
-      nextWallet = creditCash(nextWallet, notionalPaise)
+      nextPortfolio = applyTradeFill(nextPortfolio, fill)
+      return fill
+    })
+    const consumedByPrice = new Map<number, number>()
+    for (const depthFill of execution.fills) consumedByPrice.set(depthFill.pricePaise, (consumedByPrice.get(depthFill.pricePaise) ?? 0) + depthFill.quantity)
+    const remainingSide = (order.side === 'buy' ? depth.asks : depth.bids).map((level) => ({
+      ...level,
+      quantity: Math.max(0, level.quantity - (consumedByPrice.get(level.pricePaise) ?? 0)),
+    }))
+    const remainingBids = order.side === 'sell' ? remainingSide : depth.bids
+    const remainingAsks = order.side === 'buy' ? remainingSide : depth.asks
+    const bidQuantity = remainingBids.reduce((sum, level) => sum + level.quantity, 0)
+    const askQuantity = remainingAsks.reduce((sum, level) => sum + level.quantity, 0)
+    remainingDepthByStock.set(keyOf(order.stockId), {
+      ...depth, bids: remainingBids, asks: remainingAsks, bidQuantity, askQuantity,
+      imbalance: (bidQuantity - askQuantity) / Math.max(1, bidQuantity + askQuantity),
+    })
+    const previousFilled = order.filledQuantity ?? 0
+    const previousNotional = order.filledNotionalPaise ?? ((order.fillPricePaise ?? 0) * previousFilled)
+    const filledQuantity = previousFilled + execution.filledQuantity
+    const filledNotionalPaise = previousNotional + execution.notionalPaise
+    if (!Number.isSafeInteger(filledQuantity) || !Number.isSafeInteger(filledNotionalPaise)) {
+      throw new Error('Cumulative order execution exceeds safe integer limits')
     }
+    const remainingQuantity = order.quantity - filledQuantity
+    const isComplete = remainingQuantity === 0
 
-    nextPortfolio = applyTradeFill(nextPortfolio, fill)
-
-    const nextReservedCash = { ...nextAccount.reservedCashByOrder }
-    const nextReservedShares = { ...nextAccount.reservedSharesByOrder }
-    delete nextReservedCash[order.id]
-    delete nextReservedShares[order.id]
+    // Release unused market/limit BUY reservation only when the order is complete.
+    if (isComplete && order.side === 'buy') {
+      const unused = nextReservedCash[order.id] ?? 0
+      if (unused > 0) nextWallet = releaseReservedCash(nextWallet, unused)
+      delete nextReservedCash[order.id]
+    }
+    if (isComplete) delete nextReservedShares[order.id]
 
     nextAccount = {
-      ...nextAccount,
+      ...working,
       wallet: nextWallet,
       portfolio: nextPortfolio,
-      orders: nextAccount.orders.map((item) =>
-        item.id === order.id
-          ? {
-              ...item,
-              status: 'filled' as const,
-              filledAt: tick,
-              fillPricePaise: quote.pricePaise,
-            }
-          : item,
-      ),
+      orders: working.orders.map((item) => item.id === order.id ? {
+        ...item,
+        status: isComplete ? 'filled' as const : 'partially-filled' as const,
+        filledQuantity,
+        remainingQuantity,
+        filledNotionalPaise,
+        fillPricePaise: Math.round(filledNotionalPaise / filledQuantity),
+        ...(isComplete ? { filledAt: tick } : {}),
+      } : item),
       reservedCashByOrder: nextReservedCash,
       reservedSharesByOrder: nextReservedShares,
-      ledger: [...nextAccount.ledger, fill],
-      settledOrderIds: [...nextAccount.settledOrderIds, order.id],
+      ledger: [...working.ledger, ...fillRecords],
+      settledOrderIds: isComplete && !working.settledOrderIds.includes(order.id)
+        ? [...working.settledOrderIds, order.id]
+        : working.settledOrderIds,
     }
-
-    fills.push(fill)
+    fills.push(...fillRecords)
   }
 
-  return {
-    account: nextAccount,
-    fills,
-    rejectedOrderIds,
-  }
+  return { account: nextAccount, fills, rejectedOrderIds }
 }

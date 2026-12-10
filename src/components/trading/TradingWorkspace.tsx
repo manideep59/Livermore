@@ -3,6 +3,8 @@ import type { OrderType } from '../../engine/trading/orders'
 import { formatIST } from '../../engine/clock'
 import { useSimulationStore } from '../../features/simulation/simulationStore'
 import { InteractiveCandlestickChart } from '../dashboard/InteractiveCandlestickChart'
+import { executeAgainstDepth, generateMarketDepth } from '../../engine/market/depth'
+import { MarketDepthPanel } from '../market/MarketDepthPanel'
 
 function rupees(value: number): string {
   return `₹${value.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
@@ -36,12 +38,18 @@ export function TradingWorkspace() {
   const limitPaise = Math.round(Number(limitPrice) * 100)
   const referencePrice = quote?.price ?? 0
   const previewPrice = orderType === 'limit' && Number.isFinite(limitPaise) && limitPaise > 0 ? limitPaise / 100 : referencePrice
-  const estimatedNotionalPaise = Number.isSafeInteger(qty) && qty > 0 ? Math.round(previewPrice * 100) * qty : 0
   const filteredStocks = useMemo(() => controller?.game.stocks.filter((item) => `${item.symbol} ${item.name} ${item.sector}`.toLowerCase().includes(filter.toLowerCase())) ?? [], [controller, filter])
-  const panel = useMemo(() => ({
-    id: 'terminal-selected-chart', type: 'candlestick' as const, title: stock ? `${stock.symbol} · Price chart` : 'Price chart',
+  const depth = stock && quote && controller
+    ? generateMarketDepth(controller.game.seed, stock, Math.round(quote.price * 100), controller.game.tick)
+    : null
+  const depthPreview = depth && Number.isSafeInteger(qty) && qty > 0
+    ? executeAgainstDepth({ depth, side, quantity: qty, ...(orderType === 'limit' && Number.isSafeInteger(limitPaise) && limitPaise > 0 ? { limitPricePaise: limitPaise } : {}) })
+    : null
+  const estimatedNotionalPaise = depthPreview?.notionalPaise ?? (Number.isSafeInteger(qty) && qty > 0 ? Math.round(previewPrice * 100) * qty : 0)
+  const panel = {
+    id: 'terminal-selected-chart', type: 'candlestick' as const, title: `${stock?.symbol ?? 'Select instrument'} · Price chart`,
     source: 'selected-stock' as const, visible: true, stockId: stock?.id, timeframe: '1m' as const, indicators: [],
-  }), [stock])
+  }
 
   useEffect(() => {
     const fills = controller?.tradingAccount.ledger ?? []
@@ -104,7 +112,7 @@ export function TradingWorkspace() {
     }
   }
 
-  const pendingOrders = account.orders.filter((order) => order.status === 'pending')
+  const pendingOrders = account.orders.filter((order) => order.status === 'pending' || order.status === 'partially-filled')
   const ledger = [...account.ledger].reverse()
   const selectedRules = account.automationRules.filter((rule) => rule.stockId === stock.id)
   const allOptionOrders = controller.optionOrders ?? []
@@ -142,6 +150,7 @@ export function TradingWorkspace() {
           <div className="instrument-price"><strong>{rupees(quote.price)}</strong><span className={quote.price >= quote.prevClose ? 'positive-text' : 'negative-text'}>{quote.price >= quote.prevClose ? '+' : ''}{(((quote.price - quote.prevClose) / quote.prevClose) * 100).toFixed(2)}%</span></div>
         </div>
         <div className="panel terminal-chart"><InteractiveCandlestickChart panel={panel} state={controller} onConfigChange={() => undefined}/></div>
+        {depth && <MarketDepthPanel depth={depth} title={`${stock.symbol} · Market depth`}/>}
         <section className="panel terminal-data-panel">
           <div className="panel-heading"><div><h2>Order activity</h2><p>Stock orders, executions and automation for this account</p></div>
             <div className="terminal-tabs">
@@ -150,8 +159,8 @@ export function TradingWorkspace() {
               <button className={activeTab === 'automation' ? 'selected' : ''} onClick={() => setActiveTab('automation')}>Automation</button>
             </div>
           </div>
-          {activeTab === 'orders' && <div className="terminal-table-wrap"><table className="terminal-table"><thead><tr><th>Instrument</th><th>Side</th><th>Type</th><th>Qty</th><th>Status</th><th>Action</th></tr></thead><tbody>{account.orders.slice().reverse().map((order) => { const item = controller.game.stocks.find((entry) => entry.id === order.stockId); return <tr key={order.id}><td>{item?.symbol ?? order.stockId}</td><td className={order.side === 'buy' ? 'positive-text' : 'negative-text'}>{order.side.toUpperCase()}</td><td>{order.type.toUpperCase()}</td><td>{order.quantity}</td><td><span className={`order-status ${order.status}`}>{order.status}</span></td><td>{order.status === 'pending' ? <button className="table-action" onClick={() => { try { cancelOrder(order.id); setNotice(`Cancelled ${order.id}.`); setError('') } catch (caught) { setError(caught instanceof Error ? caught.message : 'Cancellation failed.') } }}>Cancel</button> : order.fillPricePaise ? moneyPaise(order.fillPricePaise) : '—'}</td></tr> })}</tbody></table>{account.orders.length === 0 && <p className="muted table-empty">No stock orders yet.</p>}</div>}
-          {activeTab === 'trades' && <div className="terminal-table-wrap"><table className="terminal-table"><thead><tr><th>Time</th><th>Instrument</th><th>Side</th><th>Qty</th><th>Execution price</th><th>Notional</th></tr></thead><tbody>{ledger.map((fill) => <tr key={`${fill.orderId}-${fill.executedAt}`}><td>{formatIST(fill.executedAt)}</td><td>{controller.game.stocks.find((item) => item.id === fill.stockId)?.symbol ?? fill.stockId}</td><td className={fill.side === 'buy' ? 'positive-text' : 'negative-text'}>{fill.side.toUpperCase()}</td><td>{fill.quantity}</td><td>{moneyPaise(fill.pricePaise)}</td><td>{moneyPaise(fill.notionalPaise)}</td></tr>)}</tbody></table>{ledger.length === 0 && <p className="muted table-empty">No completed executions yet. Market orders execute on a subsequent market-processing tick.</p>}</div>}
+          {activeTab === 'orders' && <div className="terminal-table-wrap"><table className="terminal-table"><thead><tr><th>Instrument</th><th>Side</th><th>Type</th><th>Qty</th><th>Status</th><th>Action</th></tr></thead><tbody>{account.orders.slice().reverse().map((order) => { const item = controller.game.stocks.find((entry) => entry.id === order.stockId); return <tr key={order.id}><td>{item?.symbol ?? order.stockId}</td><td className={order.side === 'buy' ? 'positive-text' : 'negative-text'}>{order.side.toUpperCase()}</td><td>{order.type.toUpperCase()}</td><td>{order.filledQuantity ?? 0}/{order.quantity}</td><td><span className={`order-status ${order.status}`}>{order.status}</span></td><td>{order.status === 'pending' || order.status === 'partially-filled' ? <button className="table-action" onClick={() => { try { cancelOrder(order.id); setNotice(`Cancelled remaining quantity on ${order.id}.`); setError('') } catch (caught) { setError(caught instanceof Error ? caught.message : 'Cancellation failed.') } }}>Cancel remainder</button> : order.fillPricePaise ? moneyPaise(order.fillPricePaise) : '—'}</td></tr> })}</tbody></table>{account.orders.length === 0 && <p className="muted table-empty">No stock orders yet.</p>}</div>}
+          {activeTab === 'trades' && <div className="terminal-table-wrap"><table className="terminal-table"><thead><tr><th>Time</th><th>Instrument</th><th>Side</th><th>Qty</th><th>Execution price</th><th>Slippage</th><th>Notional</th></tr></thead><tbody>{ledger.map((fill) => <tr key={fill.fillId ?? `${fill.orderId}-${fill.executedAt}`}><td>{formatIST(fill.executedAt)}</td><td>{controller.game.stocks.find((item) => item.id === fill.stockId)?.symbol ?? fill.stockId}</td><td className={fill.side === 'buy' ? 'positive-text' : 'negative-text'}>{fill.side.toUpperCase()}</td><td>{fill.quantity}</td><td>{moneyPaise(fill.pricePaise)}</td><td>{fill.slippagePaise !== undefined ? moneyPaise(fill.slippagePaise) : '—'}</td><td>{moneyPaise(fill.notionalPaise)}</td></tr>)}</tbody></table>{ledger.length === 0 && <p className="muted table-empty">No completed executions yet. Market orders execute on a subsequent market-processing tick.</p>}</div>}
           {activeTab === 'automation' && <div className="automation-list">{selectedRules.map((rule) => <div className="automation-row" key={rule.id}><span><b>{rule.type.replace('-', ' ').toUpperCase()}</b><small>{rule.quantity} shares · {rule.status}</small></span><strong>{moneyPaise(rule.type === 'stop-loss' ? rule.triggerPricePaise : rule.type === 'take-profit' ? rule.targetPricePaise : rule.stopPricePaise)}</strong></div>)}{selectedRules.length === 0 && <p className="muted">No active or historical automation rules for {stock.symbol}.</p>}</div>}
         </section>
       </section>
@@ -161,7 +170,7 @@ export function TradingWorkspace() {
         <label className="terminal-field">Order type<select value={orderType} onChange={(event) => setOrderType(event.target.value as OrderType)}><option value="market">Market</option><option value="limit">Limit</option></select></label>
         <label className="terminal-field">Quantity (shares)<input type="number" min="1" step="1" value={quantity} onChange={(event) => setQuantity(event.target.value)}/></label>
         {orderType === 'limit' && <label className="terminal-field">Limit price (₹)<input type="number" min="0.05" step="0.05" value={limitPrice} onChange={(event) => setLimitPrice(event.target.value)} placeholder={quote.price.toFixed(2)}/></label>}
-        <div className="order-preview"><div><span>Reference price</span><b>{rupees(referencePrice)}</b></div><div><span>Estimated notional</span><b>{moneyPaise(estimatedNotionalPaise)}</b></div><div><span>Available cash</span><b>{moneyPaise(availableCash)}</b></div><p>Preview shows gross notional only. Market BUY reservations can be higher to cover the upper circuit; brokerage, taxes and exchange charges are not currently modelled.</p></div>
+        <div className="order-preview"><div><span>Reference price</span><b>{rupees(referencePrice)}</b></div><div><span>Estimated depth VWAP</span><b>{depthPreview?.averagePricePaise ? moneyPaise(depthPreview.averagePricePaise) : '—'}</b></div><div><span>Estimated notional</span><b>{moneyPaise(estimatedNotionalPaise)}</b></div><div><span>Visible fill capacity</span><b>{depthPreview ? `${depthPreview.filledQuantity.toLocaleString('en-IN')} / ${qty.toLocaleString('en-IN')}` : '—'}</b></div><div><span>Estimated slippage</span><b>{depthPreview?.slippagePaise !== null && depthPreview?.slippagePaise !== undefined ? moneyPaise(depthPreview.slippagePaise) : '—'}</b></div><div><span>Available cash</span><b>{moneyPaise(availableCash)}</b></div><p>Preview consumes currently displayed simulated depth. Unfilled quantity remains open for later market ticks. Market BUY reservations can be higher to cover the upper circuit; fees are not modelled.</p></div>
         <button className={`primary-button trade-submit ${side}`} onClick={submit}>Place {side} {orderType} order</button>
         <p className="muted tiny">Submitting creates a pending order. The engine determines whether and when it fills.</p>
         <div className="ticket-divider"/>

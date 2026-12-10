@@ -101,25 +101,30 @@ export function assertValidSimulationControllerState(
       || !Number.isSafeInteger(order.createdAt) || order.createdAt > state.game.tick
       || !['buy', 'sell'].includes(String(order.side))
       || !['market', 'limit'].includes(String(order.type))
-      || !['pending', 'filled', 'cancelled'].includes(String(order.status))
+      || !['pending', 'partially-filled', 'filled', 'cancelled'].includes(String(order.status))
       || (order.type === 'limit' && (!Number.isSafeInteger(order.limitPricePaise) || (order.limitPricePaise as number) <= 0))
       || (order.type === 'market' && order.limitPricePaise !== undefined)
+      || (order.reservationPricePaise !== undefined && (!Number.isSafeInteger(order.reservationPricePaise) || (order.reservationPricePaise as number) <= 0))
       || (order.status === 'filled' && (!Number.isSafeInteger(order.filledAt)
         || (order.filledAt as number) < (order.createdAt as number)
         || (order.filledAt as number) > state.game.tick
         || !Number.isSafeInteger(order.fillPricePaise) || (order.fillPricePaise as number) <= 0))
-      || (order.status !== 'filled' && (order.filledAt !== undefined || order.fillPricePaise !== undefined))) {
+      || (order.status === 'partially-filled' && (!Number.isSafeInteger(order.filledQuantity) || (order.filledQuantity as number) <= 0 || (order.filledQuantity as number) >= (order.quantity as number) || !Number.isSafeInteger(order.remainingQuantity) || (order.remainingQuantity as number) !== (order.quantity as number) - (order.filledQuantity as number)))
+      || (order.status === 'pending' && order.filledQuantity !== undefined && order.filledQuantity !== 0)
+      || (order.status === 'pending' && order.fillPricePaise !== undefined)
+      || (order.status !== 'filled' && order.filledAt !== undefined)) {
       throw new Error('Trading account contains an invalid or duplicate stock order')
     }
     stockOrderIds.add(order.id)
     stockOrdersById.set(order.id, order)
   }
 
-  const stockFillOrderIds = new Set<string>()
+  const stockFillIds = new Set<string>()
+  const stockFillsByOrder = new Map<string, { quantity: number; notional: number; latestTick: number }>()
   for (const fill of account.ledger) {
     if (!isRecord(fill) || typeof fill.orderId !== 'string'
-      || stockFillOrderIds.has(fill.orderId)
       || !stockOrdersById.has(fill.orderId)
+      || (fill.fillId !== undefined && (typeof fill.fillId !== 'string' || !fill.fillId.trim()))
       || !Number.isSafeInteger(fill.quantity) || fill.quantity <= 0
       || !Number.isSafeInteger(fill.pricePaise) || fill.pricePaise <= 0
       || !Number.isSafeInteger(fill.notionalPaise)
@@ -127,31 +132,67 @@ export function assertValidSimulationControllerState(
       || !Number.isSafeInteger(fill.executedAt)
       || String(fill.stockId) !== String(stockOrdersById.get(fill.orderId)?.stockId)
       || fill.side !== stockOrdersById.get(fill.orderId)?.side
-      || fill.quantity !== stockOrdersById.get(fill.orderId)?.quantity
-      || fill.executedAt !== stockOrdersById.get(fill.orderId)?.filledAt
-      || fill.pricePaise !== stockOrdersById.get(fill.orderId)?.fillPricePaise) {
-      throw new Error('Trading ledger contains an invalid or duplicate stock fill')
+      || (fill.referencePricePaise !== undefined && (!Number.isSafeInteger(fill.referencePricePaise) || (fill.referencePricePaise as number) <= 0))
+      || (fill.slippagePaise !== undefined && (!Number.isSafeInteger(fill.slippagePaise) || (fill.slippagePaise as number) < 0))
+      || (fill.referencePricePaise !== undefined && fill.slippagePaise !== undefined && fill.slippagePaise !== Math.abs((fill.pricePaise as number) - (fill.referencePricePaise as number)))) {
+      throw new Error('Trading ledger contains an invalid stock fill')
     }
-    stockFillOrderIds.add(fill.orderId)
+    const fillIdentity = (fill.fillId as string | undefined) ?? fill.orderId
+    if (stockFillIds.has(fillIdentity)) throw new Error('Trading ledger contains a duplicate stock fill')
+    stockFillIds.add(fillIdentity)
+    const aggregate = stockFillsByOrder.get(fill.orderId) ?? { quantity: 0, notional: 0, latestTick: fill.executedAt as number }
+    aggregate.quantity += fill.quantity as number
+    aggregate.notional += fill.notionalPaise as number
+    aggregate.latestTick = Math.max(aggregate.latestTick, fill.executedAt as number)
+    if (!Number.isSafeInteger(aggregate.quantity) || !Number.isSafeInteger(aggregate.notional)) {
+      throw new Error('Trading ledger aggregate exceeds safe integer limits')
+    }
+    stockFillsByOrder.set(fill.orderId, aggregate)
   }
   for (const order of account.orders) {
-    if (order.status === 'filled' && !stockFillOrderIds.has(order.id)) {
-      throw new Error(`Filled stock order has no ledger fill: ${order.id}`)
+    const aggregate = stockFillsByOrder.get(order.id)
+    const filledQuantity = aggregate?.quantity ?? 0
+    const filledNotional = aggregate?.notional ?? 0
+    if (order.status === 'filled' && filledQuantity !== order.quantity) {
+      throw new Error(`Filled stock order has no ledger fill or has incomplete ledger fills: ${order.id}`)
     }
-    if (order.status !== 'filled' && stockFillOrderIds.has(order.id)) {
-      throw new Error(`Unfilled stock order has a ledger fill: ${order.id}`)
+    if ((order.status === 'partially-filled' || order.status === 'cancelled') && filledQuantity >= order.quantity) {
+      throw new Error(`Partially-filled stock order has invalid ledger quantity: ${order.id}`)
+    }
+    if (order.status === 'pending' && filledQuantity !== 0) {
+      throw new Error(`Pending stock order unexpectedly has ledger fills: ${order.id}`)
+    }
+    if (order.remainingQuantity !== undefined && order.remainingQuantity !== order.quantity - filledQuantity) {
+      throw new Error(`Stock order remaining quantity does not match its ledger: ${order.id}`)
+    }
+    if (order.filledNotionalPaise !== undefined && order.filledNotionalPaise !== filledNotional) {
+      throw new Error(`Stock order filled notional does not match its ledger: ${order.id}`)
+    }
+    if (order.reservationPricePaise !== undefined && order.side !== 'buy') {
+      throw new Error(`Non-BUY stock order has a cash reservation price: ${order.id}`)
+    }
+    if (filledQuantity > 0) {
+      if (order.filledQuantity !== undefined && order.filledQuantity !== filledQuantity) {
+        throw new Error(`Stock order filled quantity does not match its ledger: ${order.id}`)
+      }
+      if (order.fillPricePaise !== undefined && order.fillPricePaise !== Math.round(filledNotional / filledQuantity)) {
+        throw new Error(`Stock order average fill price does not match its ledger: ${order.id}`)
+      }
+      if (order.status === 'filled' && order.filledAt !== aggregate?.latestTick) {
+        throw new Error(`Stock order completion tick does not match its ledger: ${order.id}`)
+      }
     }
   }
 
   for (const [orderId, amount] of Object.entries(account.reservedCashByOrder)) {
     const order = account.orders.find((item) => item.id === orderId)
-    if (!order || order.status !== 'pending' || order.side !== 'buy' || amount <= 0) {
+    if (!order || (order.status !== 'pending' && order.status !== 'partially-filled') || order.side !== 'buy' || amount <= 0) {
       throw new Error(`Orphaned stock cash reservation: ${orderId}`)
     }
   }
   for (const [orderId, quantity] of Object.entries(account.reservedSharesByOrder)) {
     const order = account.orders.find((item) => item.id === orderId)
-    if (!order || order.status !== 'pending' || order.side !== 'sell' || quantity <= 0) {
+    if (!order || (order.status !== 'pending' && order.status !== 'partially-filled') || order.side !== 'sell' || quantity <= 0) {
       throw new Error(`Orphaned stock share reservation: ${orderId}`)
     }
   }

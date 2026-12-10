@@ -4,7 +4,7 @@ import type { StockId } from '../market/candles'
 
 export type OrderSide = 'buy' | 'sell'
 export type OrderType = 'market' | 'limit'
-export type OrderStatus = 'pending' | 'filled' | 'cancelled'
+export type OrderStatus = 'pending' | 'partially-filled' | 'filled' | 'cancelled'
 
 export interface Order {
   id: string
@@ -13,10 +13,18 @@ export interface Order {
   type: OrderType
   quantity: number
   limitPricePaise?: number
+  /** Per-share cash reservation ceiling for an open BUY order. */
+  reservationPricePaise?: number
   createdAt: Tick
   status: OrderStatus
-  filledAt?: Tick
+  /** Cumulative quantity executed across all fills. */
+  filledQuantity?: number
+  /** Quantity still resting in the book. */
+  remainingQuantity?: number
+  /** VWAP across fills, rounded to the nearest paise. */
   fillPricePaise?: number
+  filledNotionalPaise?: number
+  filledAt?: Tick
 }
 
 export interface NewOrder {
@@ -37,12 +45,17 @@ export interface PriceSnapshot {
 
 export interface TradeFill {
   orderId: string
+  /** Unique identity for each partial fill; legacy full fills may omit it. */
+  fillId?: string
   stockId: StockId
   side: OrderSide
   quantity: number
   pricePaise: number
   notionalPaise: number
   executedAt: Tick
+  /** Mid-price reference used to calculate adverse execution slippage. */
+  referencePricePaise?: number
+  slippagePaise?: number
 }
 
 export type OrderBook = Order[]
@@ -131,7 +144,7 @@ export function placeOrder(
 export function getPendingOrders(
   orderBook: OrderBook,
 ): Order[] {
-  return orderBook.filter((order) => order.status === 'pending')
+  return orderBook.filter((order) => order.status === 'pending' || order.status === 'partially-filled')
 }
 
 /** Cancel a pending order. Filled or already-cancelled orders cannot be cancelled. */
@@ -149,7 +162,7 @@ export function cancelOrder(
 
   const order = orderBook[index]
 
-  if (order.status !== 'pending') {
+  if (order.status !== 'pending' && order.status !== 'partially-filled') {
     throw new Error(`Cannot cancel an order with status: ${order.status}`)
   }
 

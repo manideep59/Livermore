@@ -293,3 +293,26 @@
 .option-greeks-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:7px; }
 .option-greeks-grid span { display:flex; justify-content:space-between; gap:8px; padding:7px 8px; border-radius:6px; background:rgba(168,179,199,.06); color:#A8B3C7; font-size:10px; }
 .option-greeks-grid b { color:#E8EEF5; font-variant-numeric:tabular-nums; }
+
+/* Market depth / Level-2 liquidity workspace */
+.market-depth-panel { padding: 18px; margin: 14px 0; }
+.depth-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; padding: 12px 0 16px; border-bottom: 1px solid var(--border, rgba(168,179,199,.16)); }
+.depth-summary span { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.depth-summary small, .depth-side-heading span { color: var(--text-secondary, #A8B3C7); font-size: 11px; }
+.depth-summary b { font-size: 13px; font-variant-numeric: tabular-nums; }
+.depth-book-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; padding-top: 14px; }
+.depth-side { min-width: 0; }
+.depth-side-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.depth-level { display: grid; grid-template-columns: minmax(30px, 1fr) 82px 58px 24px; align-items: center; gap: 8px; min-height: 27px; position: relative; font-size: 12px; font-variant-numeric: tabular-nums; }
+.depth-level > b { text-align: right; }
+.depth-level > span:not(.depth-bar-track), .depth-level > small { text-align: right; color: var(--text-secondary, #A8B3C7); }
+.depth-bar-track { height: 8px; border-radius: 3px; overflow: hidden; background: rgba(168,179,199,.08); }
+.depth-bar-track i { display: block; height: 100%; border-radius: inherit; }
+.depth-bid .depth-bar-track i { background: rgba(53,208,127,.48); margin-left: auto; }
+.depth-ask .depth-bar-track i { background: rgba(255,100,124,.48); }
+.depth-bid .depth-level > b { color: #35D07F; }
+.depth-ask .depth-level > b { color: #FF647C; }
+.depth-footer { display: flex; justify-content: space-between; gap: 12px; padding-top: 12px; margin-top: 10px; border-top: 1px solid var(--border, rgba(168,179,199,.16)); color: var(--text-secondary, #A8B3C7); font-size: 11px; }
+.depth-disclaimer { margin: 10px 0 0; }
+@media (max-width: 640px) { .depth-book-grid { gap: 10px; } .depth-level { grid-template-columns: minmax(20px, 1fr) 66px 42px 18px; gap: 4px; font-size: 10px; } .depth-summary { gap: 6px; } .depth-summary b { font-size: 11px; } }
+.order-status.partially-filled { color: #5BC0BE; background: rgba(91,192,190,.12); }

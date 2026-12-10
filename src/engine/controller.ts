@@ -1,8 +1,8 @@
 import type { GameState } from './state'
 import { advanceMinutes as advanceGameMinutes } from './step'
-import { MARKET_OPEN, marketPhase, tickToParts, type Tick } from './clock'
+import { marketPhase, type Tick } from './clock'
 import { hashSeed, hashToUnit } from './rng'
-import { generateMinuteVolume } from './market/volume'
+import { generateMarketDepth } from './market/depth'
 import { circuitLimits } from './market/circuits'
 import {
   createMarketHistory,
@@ -866,11 +866,11 @@ export function cancelControllerOptionOrder(
 }
 
 /**
- * Estimate the option-side executable quantity from deterministic underlying
- * minute volume. The simulator allocates 5% of underlying traded shares to
- * the option market for that underlying, shared by all option contracts and
- * orders during the minute. This is an educational liquidity assumption, not
- * an exchange feed. The same seed/tick always produces the same capacity.
+ * Estimate option-side executable quantity from the deterministic visible
+ * depth of its underlying. A conservative share of the average displayed
+ * bid/ask quantity is allocated to the option market, shared by contracts on
+ * that underlying for the minute. This is a simulation assumption, not an
+ * exchange feed.
  */
 function getControllerOptionLiquidityUnits(
   state: SimulationControllerState,
@@ -882,16 +882,15 @@ function getControllerOptionLiquidityUnits(
   if (!stock || !quote) {
     throw new Error(`Underlying stock not found: ${String(contract.underlyingStockId)}`)
   }
-  const parts = tickToParts(processedTick)
-  const minuteOfSession = parts.minuteOfDay - MARKET_OPEN
-  const underlyingVolume = generateMinuteVolume(
+  const depth = generateMarketDepth(
     state.game.seed,
     stock,
-    quote.price,
+    rupeesToPaise(quote.price),
     processedTick,
-    minuteOfSession,
   )
-  return Math.floor(underlyingVolume * 0.05)
+  // Options liquidity is a conservative allocation of visible underlying depth.
+  // This preserves a shared, deterministic capacity across contracts on one underlying.
+  return Math.floor(((depth.bidQuantity + depth.askQuantity) / 2) * 0.125)
 }
 
 /**
@@ -1337,9 +1336,22 @@ export function advanceControllerByMinutes(
       }))
       const automationResult = processTradingAutomations(tradingAccount, snapshots)
       tradingAccount = automationResult.account
+      const executionQuotes = snapshots.map(({ stockId, pricePaise }) => {
+        const stock = game.stocks.find((item) => item.id === stockId)
+        const quote = game.quotes.find((item) => item.stockId === stockId)
+        if (!stock || !quote) return { stockId, pricePaise }
+        const limits = circuitLimits(quote.prevClose, stock.circuitBand, stock.tickSize)
+        return {
+          stockId,
+          pricePaise,
+          maxBuyPricePaise: rupeesToPaise(limits.upper),
+          minSellPricePaise: rupeesToPaise(limits.lower),
+          depth: generateMarketDepth(game.seed, stock, pricePaise, processedTick),
+        }
+      })
       const executionResult = processTradingOrders(
         tradingAccount,
-        snapshots.map(({ stockId, pricePaise }) => ({ stockId, pricePaise })),
+        executionQuotes,
         processedTick,
       )
       tradingAccount = executionResult.account

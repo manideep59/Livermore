@@ -14,6 +14,8 @@ import {
 } from '../../features/options/optionsAnalytics'
 import { InteractiveCandlestickChart } from '../dashboard/InteractiveCandlestickChart'
 import type { ChartPanelConfig } from '../../features/dashboard/dashboardStore'
+import { generateMarketDepth } from '../../engine/market/depth'
+import { MarketDepthPanel } from '../market/MarketDepthPanel'
 
 type TicketAction = 'open-long' | 'open-short' | 'close-long' | 'close-short'
 type OrderMode = 'market' | 'limit'
@@ -167,6 +169,9 @@ export function OptionsWorkspace() {
   const contracts = chain?.contracts ?? []
   const selectedContract = contracts.find((item) => item.id === selectedContractId) ?? contracts.find((item) => item.optionType === 'CE' && item.strikePricePaise === chain?.atmStrikePricePaise) ?? contracts[0]
   const selectedQuote = selectedContract ? quotes.get(selectedContract.id) : undefined
+  const underlyingDepth = controller && stock && spotQuote
+    ? generateMarketDepth(controller.game.seed, stock, Math.round(spotQuote.price * 100), controller.game.tick)
+    : null
   const openPositions = optionsAccount?.optionPositions.filter((position) => position.status === 'open') ?? []
   const selectedPosition = openPositions.find((position) => position.positionId === positionId)
   const lots = Number(lotsInput)
@@ -273,6 +278,8 @@ export function OptionsWorkspace() {
       <label>Expiry<select value={selectedExpiry?.dayIndex ?? ''} onChange={(event) => setExpiryDay(Number(event.target.value))}>{expiries.map((expiry) => <option key={expiry.dayIndex} value={expiry.dayIndex}>{formatExpiry(expiry.dayIndex)} · {expiry.kind}</option>)}</select></label>
       <div className="options-underlying-price"><span className="muted small">Underlying price</span><strong>{moneyPaise(spotPaise)}</strong><span className="muted small">Model volatility {(stock.annualVol * 100).toFixed(1)}% · lot size {lotSize}</span></div>
     </div>
+
+    {underlyingDepth && <MarketDepthPanel depth={underlyingDepth} title={`${stock.symbol} · Underlying liquidity`} subtitle="Reference depth used by the options liquidity allocation model"/>}
 
     <div className="options-main-grid">
       <section className="panel options-chain-panel">

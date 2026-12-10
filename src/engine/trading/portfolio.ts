@@ -21,7 +21,7 @@ export interface Portfolio {
   holdings: Record<string, Holding>
   realisedPnlPaise: number
 
-  /** Order IDs already applied, preventing duplicate execution accounting. */
+  /** Applied order/fill identities, preventing duplicate execution accounting. */
   appliedOrderIds: string[]
 }
 
@@ -75,7 +75,7 @@ export function getAverageCostPaise(holding: Holding): number {
  * SELL:
  *   Removes shares and realises P&L using average-cost accounting.
  *
- * Duplicate order IDs are ignored to prevent double application.
+ * Duplicate fill identities (or legacy order IDs) are ignored to prevent double application.
  */
 export function applyTradeFill(
   portfolio: Portfolio,
@@ -127,7 +127,8 @@ export function applyTradeFill(
     throw new TypeError('Execution tick must be a safe integer')
   }
 
-  if (portfolio.appliedOrderIds.includes(fill.orderId)) {
+  const applicationId = fill.fillId ?? fill.orderId
+  if (portfolio.appliedOrderIds.includes(applicationId)) {
     return portfolio
   }
 
@@ -162,7 +163,7 @@ export function applyTradeFill(
       },
       appliedOrderIds: [
         ...portfolio.appliedOrderIds,
-        fill.orderId,
+        applicationId,
       ],
     }
   }
@@ -212,7 +213,7 @@ export function applyTradeFill(
     realisedPnlPaise: nextRealisedPnl,
     appliedOrderIds: [
       ...portfolio.appliedOrderIds,
-      fill.orderId,
+      applicationId,
     ],
   }
 }
