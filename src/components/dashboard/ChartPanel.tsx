@@ -1,18 +1,32 @@
 import type { ChartPanelConfig } from '../../features/dashboard/dashboardStore'
+import type { SimulationControllerState } from '../../engine/controller'
+import { selectLivermore30 } from '../../features/dashboard/marketSelectors'
 
-const series = {
-  candlestick: [68, 61, 64, 48, 53, 39, 43, 31, 36, 22, 27, 15, 19],
-  heatmap: [32, 48, 24, 65, 43, 77, 55, 34, 61, 46, 73, 39],
-  'options-volatility': [62, 54, 47, 40, 34, 31, 36, 44, 55, 67, 78],
-  'portfolio-performance': [75, 70, 73, 61, 64, 50, 54, 42, 47, 32, 36, 24],
-  risk: [24, 28, 31, 29, 39, 44, 41, 52, 48, 57, 61],
-} satisfies Record<ChartPanelConfig['type'], number[]>
+export function ChartPanel({ panel, state, onExpand, onRemove }: {
+  panel: ChartPanelConfig
+  state: SimulationControllerState
+  onExpand: () => void
+  onRemove: () => void
+}) {
+  const market = selectLivermore30(state)
+  const values = market.history.map((item) => item.value)
+  const min = Math.min(...values, market.value)
+  const max = Math.max(...values, market.value)
+  const points = values.map((value, index) => {
+    const y = 82 - ((value - min) / Math.max(max - min, 0.01)) * 70
+    return `${(index / Math.max(values.length - 1, 1)) * 300},${y}`
+  }).join(' ')
+  const isPortfolioPanel = panel.type === 'portfolio-performance' || panel.type === 'risk'
+  const hasPortfolio = Object.keys(state.tradingAccount.portfolio.holdings).length > 0
+  const isOptionsPanel = panel.type === 'options-volatility'
 
-export function ChartPanel({ panel, onExpand, onRemove }: { panel: ChartPanelConfig; onExpand: () => void; onRemove: () => void }) {
-  const points = series[panel.type].map((value, index) => `${index * 25},${value}`).join(' ')
   return <section className="panel chart-panel">
-    <div className="panel-heading"><div><h3>{panel.title}</h3><p>{panel.source === 'portfolio' ? 'Available after your first trades' : 'Illustrative preview · simulated data source'}</p></div><div className="panel-tools"><button title="Expand chart" onClick={onExpand}>⛶</button><button title="Remove panel" onClick={onRemove}>×</button></div></div>
-    {panel.type === 'heatmap' ? <div className="heatmap-grid">{series.heatmap.map((value, index) => <div key={index} className={`heat-tile ${index % 3 === 0 ? 'down' : 'up'}`}><b>{['TECH','BANK','AUTO','ENERGY','HEALTH','FMCG','IT','MEDIA','METAL','REALTY','PHARMA','POWER'][index]}</b><span>{index % 3 === 0 ? '−' : '+'}{(value / 10).toFixed(1)}%</span></div>)}</div> : <div className="chart-placeholder"><div className="chart-y-labels"><span>High</span><span>Mid</span><span>Low</span></div><svg viewBox="0 0 300 90" preserveAspectRatio="none" role="img" aria-label={`${panel.title} illustrative chart`}><path d="M0 20 H300 M0 45 H300 M0 70 H300" className="chart-gridline"/><polyline points={points} className={`chart-line ${panel.type === 'risk' ? 'risk-line' : ''}`} /></svg><div className="chart-x-labels"><span>09:15</span><span>11:00</span><span>13:00</span><span>15:30</span></div></div>}
-    <div className="panel-footer"><span>ⓘ {panel.type === 'portfolio-performance' || panel.type === 'risk' ? 'Connect portfolio data to activate' : 'Select an instrument to analyse'}</span><button onClick={onExpand}>Open analysis ↗</button></div>
+    <div className="panel-heading"><div><h3>{panel.title}</h3><p>{isPortfolioPanel && !hasPortfolio ? 'Portfolio data appears after your first trade' : 'Simulated market data · 30 constituents'}</p></div><div className="panel-tools"><button title="Expand chart" onClick={onExpand}>⛶</button><button title="Remove panel" onClick={onRemove}>×</button></div></div>
+    {panel.type === 'heatmap' ? <div className="heatmap-grid">{market.movers.slice(0, 12).map((item) => <div key={item.stock.id} className={`heat-tile ${item.changePercent < 0 ? 'down' : 'up'}`}><b>{item.stock.symbol}</b><span>{item.changePercent >= 0 ? '+' : ''}{item.changePercent.toFixed(2)}%</span></div>)}</div>
+      : isPortfolioPanel && !hasPortfolio ? <div className="empty-chart-state"><strong>No portfolio data yet</strong><span>Make your first trade to activate this analysis.</span></div>
+      : isOptionsPanel && !state.optionsAccount ? <div className="empty-chart-state"><strong>Options analytics unavailable</strong><span>Enable options trading to populate volatility analysis.</span></div>
+      : values.length < 2 ? <div className="empty-chart-state"><strong>Market chart is warming up</strong><span>Advance the simulation during market hours to build benchmark history.</span></div>
+      : <div className="chart-placeholder"><div className="chart-y-labels"><span>{max.toFixed(1)}</span><span>{market.value.toFixed(1)}</span><span>{min.toFixed(1)}</span></div><svg viewBox="0 0 300 90" preserveAspectRatio="none" role="img" aria-label={`${panel.title} based on Livermore 30 benchmark history`}><path d="M0 20 H300 M0 45 H300 M0 70 H300" className="chart-gridline"/><polyline points={points} className="chart-line"/></svg><div className="chart-x-labels"><span>Open</span><span>Session</span><span>Close</span></div></div>}
+    <div className="panel-footer"><span>ⓘ {isPortfolioPanel ? (hasPortfolio ? 'Portfolio holdings detected' : 'Awaiting first trade') : isOptionsPanel ? 'Options account required' : 'Livermore 30 benchmark history'}</span><button onClick={onExpand}>Open analysis ↗</button></div>
   </section>
 }
