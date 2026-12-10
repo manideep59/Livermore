@@ -16,7 +16,7 @@ describe('options SPAN-style scenario risk', () => {
   })
   it('calculates scenario losses and identifies the worst scenario', () => {
     const result = calculateOptionsRisk([short], market, atTick)
-    expect(result.scenarioResults).toHaveLength(10)
+    expect(result.scenarioResults).toHaveLength(DEFAULT_OPTIONS_RISK_CONFIG.scenarios.length)
     expect(result.worstScenarioId).not.toBeNull()
     expect(result.scanRiskPaise).toBeGreaterThan(0)
   })
@@ -62,10 +62,22 @@ describe('options SPAN-style scenario risk', () => {
   it('uses intrinsic value at expiry', () => {
     const expiryTick = makeTick(2026, 1, 20, 15, 30)
     const result = calculateOptionsRisk([short], market, expiryTick)
-    expect(result.scenarioResults).toHaveLength(10)
+    expect(result.scenarioResults).toHaveLength(DEFAULT_OPTIONS_RISK_CONFIG.scenarios.length)
   })
   it('rejects invalid scenario shocks', () => {
     const config = { ...DEFAULT_OPTIONS_RISK_CONFIG, scenarios: [{ id: 'bad', underlyingShock: -1, volatilityShock: 0 }] }
     expect(() => calculateOptionsRisk([short], market, atTick, config)).toThrow('Underlying scenario shock')
+  })
+  it('includes gap scenarios for larger underlying moves', () => {
+    const ids = DEFAULT_OPTIONS_RISK_CONFIG.scenarios.map((scenario) => scenario.id)
+    expect(ids).toContain('gap-down-25-vol-up-20')
+    expect(ids).toContain('gap-up-25-vol-up-20')
+  })
+  it('rejects duplicate position IDs', () => {
+    expect(() => calculateOptionsRisk([short, { ...short }], market, atTick)).toThrow('Duplicate risk position ID')
+  })
+  it('rejects an excessive scenario grid', () => {
+    const scenarios = Array.from({ length: 101 }, (_, index) => ({ id: `s-${index}`, underlyingShock: 0, volatilityShock: 0 }))
+    expect(() => calculateOptionsRisk([short], market, atTick, { ...DEFAULT_OPTIONS_RISK_CONFIG, scenarios })).toThrow('cannot exceed 100')
   })
 })

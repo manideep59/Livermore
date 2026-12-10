@@ -29,7 +29,7 @@ describe('options forced square-off', () => {
 
   it('closes a risk-contributing short position when reserved collateral is insufficient', () => {
     const baseWallet = createWallet('beginner')
-    const wallet = { ...baseWallet, cashBalancePaise: 500_000, reservedCashPaise: 500_000 }
+    const wallet = { ...baseWallet, cashBalancePaise: 510_000, reservedCashPaise: 510_000 }
     let account = createOptionsTradingAccount(wallet, createPortfolio())
     account = addOptionPosition(account, {
       positionId: 'short-call-1',
@@ -37,18 +37,19 @@ describe('options forced square-off', () => {
       side: 'short',
       lots: 1,
       averageEntryPremiumPaise: 10_000,
-      marginReservedPaise: 500_000,
+      marginReservedPaise: 510_000,
     })
 
     const result = processOptionsForcedSquareOff(
       account,
-      [{ positionId: 'short-call-1', markPremiumPaise: 10_000 }],
+      [{ positionId: 'short-call-1', markPremiumPaise: 10_000, askPricePaise: 10_100 }],
       markets,
       atTick,
     )
 
     expect(result.positionsClosed).toBe(1)
     expect(result.events[0]?.positionId).toBe('short-call-1')
+    expect(result.events[0]?.premiumPaise).toBe(10_100)
     expect(result.account.optionPositions[0]?.status).toBe('closed')
     expect(result.account.optionTradeLedger.some((fill) => fill.action === 'close-short')).toBe(true)
     expect(result.squareOffComplete).toBe(true)

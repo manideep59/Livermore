@@ -2,7 +2,7 @@
  * Risk-reduction-based forced square-off for short option positions.
  *
  * This is an educational execution policy. It closes complete short positions
- * using the supplied executable option marks, prioritising risk reduction per
+ * using the supplied executable ask prices (or mark fallback), prioritising risk reduction per
  * unit of buyback value. It does not model exchange liquidity, slippage, fees,
  * partial fills, or broker-specific liquidation rules.
  */
@@ -62,7 +62,7 @@ function rankCandidates(
   report: OptionsMarginManagementResult['monitoring'],
   marks: OptionPositionMark[],
 ): Array<{ positionId: string; premiumPaise: number; riskReductionPaise: number; score: number }> {
-  const premiumById = new Map(marks.map((mark) => [mark.positionId, mark.markPremiumPaise]))
+  const premiumById = new Map(marks.map((mark) => [mark.positionId, mark.askPricePaise ?? mark.markPremiumPaise]))
   return report.positions
     .filter((position) => position.side === 'short')
     .map((position) => {

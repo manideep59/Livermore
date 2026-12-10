@@ -305,11 +305,11 @@ export function cancelControllerAutomationRule(
   return { ...state, ...syncTradingAccount(state, tradingAccount) }
 }
 
-/** Build a theoretical execution quote from the current simulated market. */
+/** Build a simulated mid, bid and ask quote from the current market inputs. */
 function getControllerOptionQuote(
   state: SimulationControllerState,
   contract: OptionContract,
-): { premiumPaise: number; status: 'active' | 'expired' } {
+): { premiumPaise: number; bidPricePaise: number | null; askPricePaise: number | null; spreadPaise: number | null; timeToExpiryYears: number; status: 'active' | 'expired' } {
   const stock = state.game.stocks.find((item) => item.id === contract.underlyingStockId)
   const quote = state.game.quotes.find((item) => item.stockId === contract.underlyingStockId)
   if (!stock || !quote) {
@@ -322,16 +322,20 @@ function getControllerOptionQuote(
     riskFreeRate: config.riskFreeRate,
   }, state.game.tick)
   if (marketQuote.status !== 'active') {
-    return { premiumPaise: 0, status: 'expired' }
+    return { premiumPaise: 0, bidPricePaise: null, askPricePaise: null, spreadPaise: null, timeToExpiryYears: marketQuote.timeToExpiryYears, status: 'expired' }
   }
   return {
-    premiumPaise: Math.max(1, Math.round(marketQuote.valuation.theoretical.theoreticalPricePaise)),
+    premiumPaise: marketQuote.midPricePaise,
+    bidPricePaise: marketQuote.bidPricePaise,
+    askPricePaise: marketQuote.askPricePaise,
+    spreadPaise: marketQuote.spreadPaise,
+    timeToExpiryYears: marketQuote.timeToExpiryYears,
     status: 'active',
   }
 }
 
 /**
- * Execute an option trade at the current simulated theoretical premium.
+ * Execute an option trade at the side-aware simulated bid or ask.
  * Options must first be enabled with enableControllerOptions(). Short opening
  * margin is estimated from the whole post-trade portfolio and then revalued.
  */
@@ -345,7 +349,11 @@ export function placeControllerOptionTrade(
   const config = state.optionsConfig ?? DEFAULT_CONTROLLER_OPTIONS_CONFIG
   const account = state.optionsAccount
   const quote = getControllerOptionQuote(state, request.contract)
-  const executionPremiumPaise = request.executionPremiumPaise ?? quote.premiumPaise
+  const sideAwareQuotePaise = request.action === 'open-long' || request.action === 'close-short'
+    ? quote.askPricePaise
+    : quote.bidPricePaise
+  if (sideAwareQuotePaise === null) throw new Error('Executable option quote is unavailable')
+  const executionPremiumPaise = request.executionPremiumPaise ?? sideAwareQuotePaise
   if (!Number.isSafeInteger(executionPremiumPaise) || executionPremiumPaise <= 0) {
     throw new RangeError('Execution premium must be a positive safe integer')
   }
@@ -923,14 +931,28 @@ export function getControllerOptionExecutionPrice(input: {
   const tickRoundedPremium = side === 'buy'
     ? Math.ceil(adversePremium / 5) * 5
     : Math.floor(adversePremium / 5) * 5
+  // A non-tick-aligned limit is still accepted for compatibility, but the
+  // resulting execution must remain on a valid ₹0.05 premium tick.
+  const tickSafeLimit = side === 'buy'
+    ? Math.floor(limitPricePaise / 5) * 5
+    : Math.ceil(limitPricePaise / 5) * 5
+  if (side === 'buy' && tickSafeLimit < 5) {
+    throw new RangeError('BUY limit is below the minimum option premium tick')
+  }
   const boundedPremium = side === 'buy'
-    ? Math.min(tickRoundedPremium, limitPricePaise)
-    : Math.max(tickRoundedPremium, limitPricePaise)
-  const premiumPaise = Math.max(1, boundedPremium)
+    ? Math.min(tickRoundedPremium, tickSafeLimit)
+    : Math.max(tickRoundedPremium, tickSafeLimit)
+  const premiumPaise = Math.max(5, boundedPremium)
   return {
     premiumPaise,
     slippagePaise: Math.abs(premiumPaise - referencePremiumPaise),
   }
+}
+
+function quoteUnderlyingPricePaise(state: SimulationControllerState, contract: OptionContract): number {
+  const quote = state.game.quotes.find((item) => item.stockId === contract.underlyingStockId)
+  if (!quote) throw new Error(`Underlying stock not found: ${String(contract.underlyingStockId)}`)
+  return rupeesToPaise(quote.price)
 }
 
 function processControllerOptionOrders(
@@ -970,9 +992,11 @@ function processControllerOptionOrders(
       }
       continue
     }
+    const referencePremiumPaise = order.side === 'buy' ? quote.askPricePaise : quote.bidPricePaise
+    if (referencePremiumPaise === null) continue
     const executable = order.side === 'buy'
-      ? quote.premiumPaise <= order.limitPricePaise
-      : quote.premiumPaise >= order.limitPricePaise
+      ? referencePremiumPaise <= order.limitPricePaise
+      : referencePremiumPaise >= order.limitPricePaise
     if (!executable) continue
 
     let liquidityUnits = remainingLiquidityByUnderlying.get(order.contract.underlyingStockId)
@@ -980,7 +1004,13 @@ function processControllerOptionOrders(
       liquidityUnits = getControllerOptionLiquidityUnits(working, order.contract, processedTick)
       remainingLiquidityByUnderlying.set(order.contract.underlyingStockId, liquidityUnits)
     }
-    const availableLots = Math.floor(liquidityUnits / order.contract.lotSize)
+    // Near-ATM contracts receive a larger share of the underlying-derived
+    // liquidity pool. Deep ITM/OTM and very short-dated contracts are thinner.
+    const moneynessDistance = Math.abs(Math.log(quoteUnderlyingPricePaise(working, order.contract) / order.contract.strikePricePaise))
+    const moneynessFactor = Math.max(0.25, 1 - Math.min(0.75, moneynessDistance * 2))
+    const expiryFactor = quote.timeToExpiryYears <= 1 / (365 * 24) ? 0.75 : 1
+    const contractCapacity = Math.floor(liquidityUnits * moneynessFactor * expiryFactor)
+    const availableLots = Math.floor(Math.min(liquidityUnits, contractCapacity) / order.contract.lotSize)
     if (availableLots <= 0) continue
     const fillLots = Math.min(order.remainingLots, availableLots)
     const remainingLots = order.remainingLots - fillLots
@@ -994,7 +1024,7 @@ function processControllerOptionOrders(
       seed: working.game.seed,
       orderId: order.id,
       side: order.side,
-      referencePremiumPaise: quote.premiumPaise,
+      referencePremiumPaise,
       limitPricePaise: order.limitPricePaise,
       fillLots,
       availableLots,
@@ -1043,7 +1073,7 @@ function processControllerOptionOrders(
         executionPremiumPaise: executionPrice.premiumPaise,
         orderId: order.id,
         fillId: `${order.id}:fill:${fillSequence}`,
-        referencePremiumPaise: quote.premiumPaise,
+        referencePremiumPaise,
         slippagePaise: executionPrice.slippagePaise,
         positionId: stablePositionId,
       })
@@ -1085,7 +1115,7 @@ function processControllerOptionOrders(
         premiumPaise: executionPrice.premiumPaise,
         notionalPaise: fillNotionalPaise,
         executedAtTick: candidate.game.tick,
-        referencePremiumPaise: quote.premiumPaise,
+        referencePremiumPaise,
         slippagePaise: executionPrice.slippagePaise,
       }
       const fills = [...order.fills, fill]
@@ -1243,7 +1273,9 @@ function processControllerOptions(
     }
     return {
       positionId: position.positionId,
-      markPremiumPaise: Math.max(1, Math.round(marketQuote.valuation.theoretical.theoreticalPricePaise)),
+      markPremiumPaise: marketQuote.midPricePaise,
+      bidPricePaise: marketQuote.bidPricePaise ?? undefined,
+      askPricePaise: marketQuote.askPricePaise ?? undefined,
     }
   })
 

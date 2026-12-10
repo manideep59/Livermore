@@ -73,6 +73,9 @@ export interface OptionsRiskReport {
 
 export const DEFAULT_OPTIONS_RISK_CONFIG: OptionsRiskConfig = {
   scenarios: [
+    { id: 'gap-down-25-vol-up-20', underlyingShock: -0.25, volatilityShock: 0.20 },
+    { id: 'gap-down-20-vol-up-15', underlyingShock: -0.20, volatilityShock: 0.15 },
+    { id: 'down-15-vol-up-15', underlyingShock: -0.15, volatilityShock: 0.15 },
     { id: 'down-10-vol-up-10', underlyingShock: -0.10, volatilityShock: 0.10 },
     { id: 'down-10-vol-down-10', underlyingShock: -0.10, volatilityShock: -0.10 },
     { id: 'down-5-vol-up-5', underlyingShock: -0.05, volatilityShock: 0.05 },
@@ -82,6 +85,9 @@ export const DEFAULT_OPTIONS_RISK_CONFIG: OptionsRiskConfig = {
     { id: 'up-5-vol-up-5', underlyingShock: 0.05, volatilityShock: 0.05 },
     { id: 'up-5-vol-down-5', underlyingShock: 0.05, volatilityShock: -0.05 },
     { id: 'up-10-vol-up-10', underlyingShock: 0.10, volatilityShock: 0.10 },
+    { id: 'up-15-vol-up-15', underlyingShock: 0.15, volatilityShock: 0.15 },
+    { id: 'gap-up-20-vol-up-20', underlyingShock: 0.20, volatilityShock: 0.20 },
+    { id: 'gap-up-25-vol-up-20', underlyingShock: 0.25, volatilityShock: 0.20 },
     { id: 'up-10-vol-down-10', underlyingShock: 0.10, volatilityShock: -0.10 },
   ],
   shortOptionMinimumRate: 0.03,
@@ -106,7 +112,8 @@ function checkedRound(value: number, label: string): number {
   return rounded
 }
 function validateConfig(config: OptionsRiskConfig): void {
-  if (!config.scenarios.length) throw new Error('At least one risk scenario is required')
+  if (!Array.isArray(config.scenarios) || !config.scenarios.length) throw new Error('At least one risk scenario is required')
+  if (config.scenarios.length > 100) throw new Error('Risk scenario grid cannot exceed 100 scenarios')
   const ids = new Set<string>()
   for (const scenario of config.scenarios) {
     if (!scenario.id.trim() || ids.has(scenario.id)) throw new Error('Scenario IDs must be non-empty and unique')
@@ -141,13 +148,19 @@ export function calculateOptionsRisk(
     marketMap.set(market.underlyingStockId, market)
   }
 
+  const positionIds = new Set<string>()
   const prepared = positions.map((position) => {
-    if (!position.positionId.trim()) throw new Error('Position ID is required')
+    if (typeof position.positionId !== 'string' || !position.positionId.trim()) throw new Error('Position ID is required')
+    if (positionIds.has(position.positionId)) throw new Error(`Duplicate risk position ID: ${position.positionId}`)
+    positionIds.add(position.positionId)
+    if (!position.contract || typeof position.contract.id !== 'string' || !position.contract.id.trim()) throw new Error('A valid option contract is required')
+    if (position.contract.optionType !== 'CE' && position.contract.optionType !== 'PE') throw new Error('Option contract type must be CE or PE')
     if (position.side !== 'long' && position.side !== 'short') throw new Error('Position side must be long or short')
     safeInteger(position.lots, 'Position lots')
     safeInteger(position.markPremiumPaise, 'Marked option premium')
     safeInteger(position.contract.lotSize, 'Contract lot size')
     safeInteger(position.contract.strikePricePaise, 'Contract strike')
+    safeInteger(position.contract.expiryDayIndex, 'Contract expiry day', true)
     const quantity = position.lots * position.contract.lotSize
     safeInteger(quantity, 'Position quantity')
     const market = marketMap.get(position.contract.underlyingStockId)
@@ -174,10 +187,11 @@ export function calculateOptionsRisk(
         timeToExpiryYears: item.timeToExpiryYears,
       }).theoreticalPricePaise
       const stressedValue = item.quantity * stressedPremium
+      if (!Number.isFinite(stressedValue) || !Number.isSafeInteger(Math.round(stressedValue))) throw new Error('Scenario position value exceeds safe integer limits')
       const direction = item.position.side === 'long' ? 1 : -1
       portfolioPnl += direction * (stressedValue - item.currentValue)
     }
-    if (!Number.isFinite(portfolioPnl)) throw new Error('Scenario P&L is not finite')
+    if (!Number.isFinite(portfolioPnl) || !Number.isSafeInteger(Math.round(portfolioPnl))) throw new Error('Scenario P&L exceeds safe integer limits')
     return { scenarioId: scenario.id, portfolioPnlPaise: Math.round(portfolioPnl), lossPaise: checkedRound(Math.max(0, -portfolioPnl), 'Scenario loss') }
   })
   const worst =
@@ -189,11 +203,19 @@ export function calculateOptionsRisk(
         null,
       )
   const shortPositions = prepared.filter((item) => item.position.side === 'short')
-  const shortUnderlyingNotional = shortPositions.reduce((sum, item) => sum + item.quantity * item.market.spotPricePaise, 0)
-  const shortMarketValue = shortPositions.reduce((sum, item) => sum + item.currentValue, 0)
+  const shortUnderlyingNotional = shortPositions.reduce((sum, item) => {
+    const next = sum + item.quantity * item.market.spotPricePaise
+    if (!Number.isSafeInteger(next)) throw new Error('Short underlying notional exceeds safe integer limits')
+    return next
+  }, 0)
+  const shortMarketValue = shortPositions.reduce((sum, item) => {
+    const next = sum + item.currentValue
+    if (!Number.isSafeInteger(next)) throw new Error('Short option market value exceeds safe integer limits')
+    return next
+  }, 0)
   if (!Number.isSafeInteger(shortUnderlyingNotional) || !Number.isSafeInteger(shortMarketValue)) throw new Error('Short exposure exceeds safe integer limits')
- const perPositionMinimum =
-  shortPositions.length * config.minimumShortPositionMarginPaise
+  const perPositionMinimum = shortPositions.length * config.minimumShortPositionMarginPaise
+  if (!Number.isSafeInteger(perPositionMinimum)) throw new Error('Per-position short margin minimum exceeds safe integer limits')
   const shortOptionMinimum = Math.max(perPositionMinimum, checkedRound(shortUnderlyingNotional * config.shortOptionMinimumRate, 'Short option minimum'))
   const concentration = checkedRound(shortUnderlyingNotional * config.concentrationRate, 'Concentration add-on')
   const exposure = checkedRound(shortMarketValue * config.exposureRate, 'Exposure add-on')
@@ -208,6 +230,7 @@ export function calculateOptionsRisk(
       const stressedVol = Math.max(0.0001, item.market.annualVolatility + scenario.volatilityShock)
       const stressed = calculateBlackScholes({ optionType: item.position.contract.optionType, spotPricePaise: stressedSpot, strikePricePaise: item.position.contract.strikePricePaise, volatility: stressedVol, riskFreeRate: item.market.riskFreeRate ?? 0.06, timeToExpiryYears: item.timeToExpiryYears }).theoreticalPricePaise
       const pnl = (item.position.side === 'long' ? 1 : -1) * item.quantity * (stressed - item.position.markPremiumPaise)
+      if (!Number.isFinite(pnl) || !Number.isSafeInteger(Math.round(pnl))) throw new Error('Position scenario P&L exceeds safe integer limits')
       worstLoss = Math.max(worstLoss, -pnl)
     }
     return { positionId: item.position.positionId, contractId: item.position.contract.id, side: item.position.side, quantity: item.quantity, currentMarketValuePaise: item.currentValue, worstScenarioLossPaise: checkedRound(Math.max(0, worstLoss), 'Position scenario loss') }

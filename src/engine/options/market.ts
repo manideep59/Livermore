@@ -24,9 +24,47 @@ export interface OptionMarketQuote {
   timeToExpiryYears: number
   status: 'active' | 'expired'
   valuation: OptionValuation
+  /** Theoretical fair-value reference rounded to the ₹0.05 option tick. */
+  premiumPaise: number
+  /** Mid/mark price; retained separately from executable bid and ask. */
+  midPricePaise: number
+  /** Best simulated buyer price. Null when the contract is expired. */
+  bidPricePaise: number | null
+  /** Best simulated seller price. Null when the contract is expired. */
+  askPricePaise: number | null
+  /** Executable ask minus bid, in paise. Null when expired. */
+  spreadPaise: number | null
 }
 
 const MINUTES_PER_CALENDAR_YEAR = 365 * 24 * 60
+const OPTION_TICK_PAISE = 5
+
+function roundToTick(value: number): number {
+  return Math.max(OPTION_TICK_PAISE, Math.round(value / OPTION_TICK_PAISE) * OPTION_TICK_PAISE)
+}
+
+/**
+ * Deterministic spread model. Wider spreads reflect higher volatility,
+ * distance from ATM and very short-dated contracts. This is a simulation
+ * model, not a representation of live exchange order-book depth.
+ */
+function buildExecutablePrices(input: {
+  midPricePaise: number
+  underlyingPricePaise: number
+  strikePricePaise: number
+  annualizedVolatility: number
+  timeToExpiryYears: number
+}): { bidPricePaise: number; askPricePaise: number; spreadPaise: number } {
+  const moneynessDistance = Math.abs(Math.log(input.underlyingPricePaise / input.strikePricePaise))
+  const moneynessTicks = Math.min(4, Math.floor(moneynessDistance * 10))
+  const volatilityTicks = Math.min(8, Math.ceil(input.annualizedVolatility * 4))
+  const expiryTicks = input.timeToExpiryYears <= 1 / (365 * 24) ? 2 : 0
+  const spreadTicks = Math.max(1, 1 + volatilityTicks + moneynessTicks + expiryTicks)
+  const halfSpread = spreadTicks * OPTION_TICK_PAISE / 2
+  const bidPricePaise = Math.max(OPTION_TICK_PAISE, Math.floor((input.midPricePaise - halfSpread) / OPTION_TICK_PAISE) * OPTION_TICK_PAISE)
+  const askPricePaise = Math.max(bidPricePaise + OPTION_TICK_PAISE, Math.ceil((input.midPricePaise + halfSpread) / OPTION_TICK_PAISE) * OPTION_TICK_PAISE)
+  return { bidPricePaise, askPricePaise, spreadPaise: askPricePaise - bidPricePaise }
+}
 
 function validateMarketConditions(conditions: OptionMarketConditions): void {
   if (
@@ -79,6 +117,17 @@ export function priceOptionContract(
     timeToExpiryYears,
   })
 
+  const premiumPaise = expired
+    ? Math.max(0, Math.round(valuation.theoretical.theoreticalPricePaise))
+    : roundToTick(valuation.theoretical.theoreticalPricePaise)
+  const executable = expired ? null : buildExecutablePrices({
+    midPricePaise: premiumPaise,
+    underlyingPricePaise: conditions.underlyingPricePaise,
+    strikePricePaise: contract.strikePricePaise,
+    annualizedVolatility: conditions.annualizedVolatility,
+    timeToExpiryYears,
+  })
+
   return {
     contractId: contract.id,
     underlyingStockId: contract.underlyingStockId,
@@ -90,6 +139,11 @@ export function priceOptionContract(
     timeToExpiryYears,
     status: expired ? 'expired' : 'active',
     valuation,
+    premiumPaise,
+    midPricePaise: premiumPaise,
+    bidPricePaise: executable?.bidPricePaise ?? null,
+    askPricePaise: executable?.askPricePaise ?? null,
+    spreadPaise: executable?.spreadPaise ?? null,
   }
 }
 

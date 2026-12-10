@@ -19,8 +19,12 @@ import { releaseReservedCash, reserveCash } from './wallet'
 
 export interface OptionPositionMark {
   positionId: string
-  /** Current executable/mark premium per underlying unit, in paise. */
+  /** Current theoretical mid/mark premium per underlying unit, in paise. */
   markPremiumPaise: number
+  /** Optional executable buyer price; used when closing a short position. */
+  bidPricePaise?: number
+  /** Optional executable seller price; used when buying back a short position. */
+  askPricePaise?: number
 }
 
 export interface OptionsMarginResult {

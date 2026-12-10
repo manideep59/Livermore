@@ -33,6 +33,12 @@ describe('dynamic option market pricing', () => {
     expect(quote.status).toBe('active')
     expect(quote.valuation.theoretical.theoreticalPricePaise).toBeGreaterThan(0)
     expect(quote.timeToExpiryYears).toBeGreaterThan(0)
+    expect(quote.bidPricePaise).toBeGreaterThan(0)
+    expect(quote.askPricePaise).toBeGreaterThan(quote.bidPricePaise!)
+    expect(quote.spreadPaise).toBe(quote.askPricePaise! - quote.bidPricePaise!)
+    expect(quote.bidPricePaise! % 5).toBe(0)
+    expect(quote.askPricePaise! % 5).toBe(0)
+    expect(quote.midPricePaise).toBe(quote.premiumPaise)
   })
 
   it('uses the contract strike and option type in valuation', () => {
@@ -104,6 +110,8 @@ describe('dynamic option market pricing', () => {
     expect(quote.status).toBe('expired')
     expect(quote.timeToExpiryYears).toBe(0)
     expect(quote.valuation.theoretical.theoreticalPricePaise).toBe(100_000)
+    expect(quote.bidPricePaise).toBeNull()
+    expect(quote.askPricePaise).toBeNull()
   })
 
   it('keeps an expired contract at intrinsic value after expiry', () => {
@@ -151,6 +159,19 @@ describe('dynamic option market pricing', () => {
 
     expect(quotes).toHaveLength(2)
     expect(quotes.map((quote) => quote.optionType)).toEqual(['CE', 'PE'])
+  })
+
+  it('produces deterministic executable quotes and widens spreads away from ATM', () => {
+    const first = priceOptionContract(contract, CONDITIONS, NOW)
+    const repeated = priceOptionContract(contract, CONDITIONS, NOW)
+    const farOtm = priceOptionContract(
+      contract,
+      { ...CONDITIONS, underlyingPricePaise: 1_500_000 },
+      NOW,
+    )
+    expect(first.bidPricePaise).toBe(repeated.bidPricePaise)
+    expect(first.askPricePaise).toBe(repeated.askPricePaise)
+    expect(farOtm.spreadPaise).toBeGreaterThan(first.spreadPaise!)
   })
 
   it('rejects a non-positive underlying price', () => {

@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { makeTick, tickToParts } from '../src/engine/clock'
 import { createInitialGameState } from '../src/engine/state'
+import { advanceMinutes as advanceGameMinutes } from '../src/engine/step'
+import { priceOptionContract } from '../src/engine/options/market'
 import {
   addOptionPosition,
   createOptionsTradingAccount,
@@ -270,6 +272,15 @@ describe('controller option limit orders', () => {
     expect(next.optionsAccount!.optionPositions).toHaveLength(1)
     expect(next.optionsAccount!.wallet.reservedCashPaise).toBe(0)
     expect(next.optionsAccount!.optionTradeLedger).toHaveLength(1)
+    const advancedGame = advanceGameMinutes(game, 1)
+    const advancedStock = advancedGame.stocks.find((item) => item.id === stock.id)!
+    const advancedSpot = Math.round(advancedGame.quotes.find((item) => item.stockId === stock.id)!.price * 100)
+    const expectedQuote = priceOptionContract(contract, {
+      underlyingPricePaise: advancedSpot,
+      annualizedVolatility: advancedStock.annualVol,
+      riskFreeRate: 0.06,
+    }, advancedGame.tick)
+    expect(next.optionOrders?.[0].fills[0].referencePremiumPaise).toBe(expectedQuote.askPricePaise)
   })
 
   it('cancels a pending BUY limit and releases its reserved premium', () => {
@@ -347,6 +358,15 @@ describe('controller short-option limit orders', () => {
     expect(next.optionOrders?.[0].status).toBe('filled')
     expect(next.optionsAccount!.optionPositions).toHaveLength(1)
     expect(next.optionsAccount!.optionPositions[0].side).toBe('short')
+    const advancedGame = advanceGameMinutes(game, 1)
+    const advancedStock = advancedGame.stocks.find((item) => item.id === stock.id)!
+    const advancedSpot = Math.round(advancedGame.quotes.find((item) => item.stockId === stock.id)!.price * 100)
+    const expectedQuote = priceOptionContract(contract, {
+      underlyingPricePaise: advancedSpot,
+      annualizedVolatility: advancedStock.annualVol,
+      riskFreeRate: 0.06,
+    }, advancedGame.tick)
+    expect(next.optionOrders?.[0].fills[0].referencePremiumPaise).toBe(expectedQuote.bidPricePaise)
     expect(next.optionsAccount!.optionPositions[0].marginReservedPaise).toBeGreaterThan(0)
     expect(next.reservedOptionMarginByOrder?.['option-short-limit-1']).toBeUndefined()
     expect(next.tradingAccount.wallet).toEqual(next.optionsAccount!.wallet)
@@ -839,6 +859,9 @@ describe('controller option execution pricing and matching', () => {
     expect(buy.premiumPaise).toBeLessThanOrEqual(102)
     expect(sell.premiumPaise).toBeGreaterThanOrEqual(98)
     expect(short.premiumPaise).toBeGreaterThanOrEqual(98)
+    expect(buy.premiumPaise % 5).toBe(0)
+    expect(sell.premiumPaise % 5).toBe(0)
+    expect(short.premiumPaise % 5).toBe(0)
   })
 
   it('records the actual execution premium and slippage in the fill and position ledger', () => {
