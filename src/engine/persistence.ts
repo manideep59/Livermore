@@ -6,6 +6,7 @@
  */
 
 import { assertValidGameState } from './state'
+import { createEconomicSimulation } from './economy/engine'
 import type { SimulationControllerState } from './controller'
 import { assertControllerOptionOrderIntegrity } from './controller'
 import { assertValidWallet } from './trading/wallet'
@@ -317,6 +318,12 @@ export function restoreSimulationControllerState(
   }
   const migrated = migrateControllerSnapshot(parsed, CONTROLLER_SNAPSHOT_VERSION, migrations)
   if (!isRecord(migrated)) throw new TypeError('Controller snapshot must be an object')
-  assertValidSimulationControllerState(migrated.state)
-  return migrated.state
+  const restored = migrated.state as SimulationControllerState
+  // Backward-compatible extension: older valid saves did not contain the economic subsystem.
+  // Initialise it from the saved seed, stock universe and simulation clock without changing trading state.
+  if (!restored.game.economic) {
+    restored.game = { ...restored.game, economic: createEconomicSimulation(restored.game.seed, restored.game.stocks, restored.game.tick) }
+  }
+  assertValidSimulationControllerState(restored)
+  return restored
 }

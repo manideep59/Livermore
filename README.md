@@ -12,7 +12,7 @@ No neon, glow or futuristic visual treatment.
 Current capabilities
 Market simulation
 Deterministic seeded market and company generation.
-30 simulated companies and the equal-weighted Livermore 30 benchmark.
+60 simulated companies: a market-cap-ranked primary 30 and an extended 30-company universe. The Livermore 30 benchmark is equal-weighted across the primary constituents.
 Simulated Indian market sessions and market clock.
 Price generation, market context, circuit limits and minute-volume generation.
 Recorded OHLCV market candles and market history.
@@ -48,7 +48,6 @@ Existing simulation clock, play/pause and speed controls.
 Execution behaviour: placing an order adds it to the engine order book. The UI reports acceptance, not a fill. The simulation engine determines if and when a pending order executes on a subsequent market-processing tick.
 Charges limitation: the current stock execution engine does not model brokerage, STT, GST or exchange fees. The order preview therefore shows gross notional and explicitly excludes those charges; it does not invent a zero-fee claim.
 Stock/options separation: the Step 10.6 terminal ticket provides the stock order-entry workflow. Dedicated options order entry and management are provided by the Step 10.7 Options workspace and options controller lifecycle.
-
 Options trading terminal (Step 10.7)
 Options chain with calls/puts, simulated expiries, strike selection and model bid/ask quotes.
 Contract valuation, implied volatility and Greeks (Delta, Gamma, Theta and Vega).
@@ -68,6 +67,19 @@ Partial stock-order cancellation releases only the remaining cash/share reservat
 Options limit-order capacity is derived from underlying visible depth and remains shared across contracts on the same underlying for a simulated minute.
 Persistence validation supports multiple stock fills per order and partially-filled/cancelled order states.
 Market-depth modelling limitation: the displayed Level-2 ladder is synthetic deterministic liquidity, not live NSE/BSE data and not a queue of actual user-submitted resting orders. Stock execution consumes the generated levels. Options limit liquidity is allocated from underlying depth; a separate premium-level options order book is not yet modelled. Direct options market trades continue to use the existing side-aware option quote path.
+Economic simulation (Step 10.9)
+60-company economic universe: the 30 largest simulated companies by generated market capitalisation form the Livermore 30 primary benchmark; the remaining 30 form the extended economy. All 60 have independent financial and operating state.
+Economic modes: Classic Market retains the existing procedural market-price model; Economic Simulation enables macroeconomic conditions, company fundamentals, business relationships, events, market expectations and news.
+Independent controls: news pacing (Slow / Standard / Advanced), event frequency (Quiet / Normal / Active), news generation, economic price modulation, company fundamentals and supply-chain propagation.
+World economy: simulated GDP growth, inflation, policy rate, liquidity, unemployment, currency index, crude oil, industrial metals, consumer demand, credit growth and economic regimes.
+Company fundamentals: revenue, growth, costs, operating profit, net profit, cash, debt, interest expense, inventory, receivables, payables, capital expenditure, operating/investing/financing cash flows, assets, liabilities, shareholder equity, retained earnings, capacity, production, demand, market share, credit risk and financial health.
+Business network: deterministic supplier/customer relationships with dependency share, substitutability, inventory buffers, contract strength and payment terms. Disruptions can propagate to dependent customers.
+Event system: structured monetary, fiscal, corporate, industry, international, environmental and consumer developments with occurrence, announcement, effective and resolution timing.
+Market integration: fundamental and expectations-based drift is passed into the existing price model as a bounded annualised stock-specific input. The original order, options, portfolio and depth engines remain shared.
+Information system: event-linked news, priority labels, company financial-health table, economic calendar and event history. News pacing controls delivery density, not the underlying economy.
+Scenario Lab: isolated scenario execution for policy-rate, crude-oil, supplier, demand and currency shocks. Scenario execution clones the economic state and does not mutate the primary save.
+Persistence: economic state, company data, business links, events, news, calendar and impact records are serializable within the existing game snapshot and therefore use the existing IndexedDB save path. Economic state is versioned independently. Legacy snapshots without economic state are extended on restore using their saved seed, stock universe and simulation tick without altering trading records.
+Modelling limitations: all 60 businesses and macro indicators are fictional synthetic educational models, not real companies, live data or investment forecasts. Event generation and financial relationships are procedural; the model does not use live news, NSE/BSE feeds, external company filings or LLM-generated facts. The initial model is intentionally simplified and should be calibrated through simulation testing before being treated as economically realistic. Supply-chain propagation is bounded to three downstream steps. Market modulation is a capped annualised stock-specific drift input, not a direct percentage price override.
 Technology stack
 React 19
 TypeScript 7
@@ -111,6 +123,7 @@ src/
   app/
     designTokens.ts
   components/
+    economy/          # economic dashboard, news, financial health, calendar and scenario lab
     dashboard/
       ChartPanel.tsx
       InteractiveCandlestickChart.tsx
@@ -123,6 +136,7 @@ src/
     trading/
       TradingWorkspace.tsx
   engine/
+    economy/         # macroeconomy, company fundamentals, networks, events, impact and scenarios
     market/          # generators, prices, candles, circuits, history, volume and depth
     options/         # contracts, chains, pricing, valuation, Greeks, expiry
     trading/         # wallet, orders, depth-aware executions, portfolio, automation, options risk
@@ -171,7 +185,7 @@ Step 10.4	Interactive chart workspace	Complete
 Step 10.5	Portfolio and trading intelligence	Complete
 Step 10.6	Trading terminal and execution experience	Complete
 Step 10.7	Options trading terminal	Complete
-Step 10.8	Market depth, order book and liquidity simulation	Implemented; verification pending
+Step 10.8	Market depth, order book and liquidity simulation	Complete
 Step 10.6 breakdown
 10.6.1 — Unified trading workspace: searchable watchlist, selected instrument, quote and chart.
 10.6.2 — Advanced stock order ticket: buy/sell, market/limit, quantity and order preview.
@@ -184,16 +198,27 @@ Step 10.7 breakdown
 10.7.3 — Positions and order management.
 10.7.4 — Strategy payoff builder and expiry analysis.
 10.7.5 — Shared account, margin, chart and integration coverage.
+Step 10.9	Economic simulation and intelligent market events	Implemented; full-suite verification pending
 Step 10.8 breakdown
 10.8.1 — Deterministic multi-level market depth engine.
 10.8.2 — Bid/ask depth ladder and imbalance visualisation.
 10.8.3 — Depth consumption, spread and slippage calculations.
 10.8.4 — Price-time priority, partial fills and remaining-order handling.
 10.8.5 — Stock/options liquidity integration and persistence validation.
+Step 10.9 breakdown
+10.9.1 — Simulation profiles, modes and economic settings.
+10.9.2 — World economy, macroeconomic indicators and regimes.
+10.9.3 — 60-company fundamentals and financial health.
+10.9.4 — Supplier/customer network and supply-chain propagation.
+10.9.5 — Structured events, policies, corporate decisions and lifecycle.
+10.9.6 — Fundamental impact, expectations and stock-specific price modulation.
+10.9.7 — News, economic calendar, company reporting and alerts.
+10.9.8 — Snapshot persistence, performance controls, causal attribution and isolated scenario execution.
 Verification workflow
 Run these from the project root after a development increment (replace the focused test path as appropriate):
 ```powershell
 npx tsc -p tsconfig.app.json --noEmit
+npm test -- tests/economy.test.ts
 npm test -- tests/market-depth.test.ts
 npm test
 npm run lint

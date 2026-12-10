@@ -102,15 +102,17 @@ export function selectMarketAnalytics(
 
   const advancers = stocks.filter((row) => row.dayChangePercent > 0).length
   const decliners = stocks.filter((row) => row.dayChangePercent < 0).length
-  const benchmarkChangePercent = stocks.length
-    ? stocks.reduce((sum, row) => sum + row.dayChangePercent, 0) / stocks.length
+  const primaryRows = stocks.filter((row) => row.stock.id < 30)
+  const benchmarkChangePercent = primaryRows.length
+    ? primaryRows.reduce((sum, row) => sum + row.dayChangePercent, 0) / primaryRows.length
     : 0
-  const benchmarkValue = stocks.length
-    ? 1000 * stocks.reduce((sum, row) => sum + row.quote.price / row.stock.listingPrice, 0) / stocks.length
+  const benchmarkValue = primaryRows.length
+    ? 1000 * primaryRows.reduce((sum, row) => sum + row.quote.price / row.stock.listingPrice, 0) / primaryRows.length
     : 1000
 
+  const primaryIds = new Set(primaryRows.map((row) => row.stock.id))
   const historyByTick = new Map<number, number[]>()
-  for (const stock of state.game.stocks) {
+  for (const stock of state.game.stocks.filter((item) => primaryIds.has(item.id))) {
     for (const candle of state.history[String(stock.id)] ?? []) {
       const returns = historyByTick.get(candle.startTick) ?? []
       returns.push(candle.close / stock.listingPrice)

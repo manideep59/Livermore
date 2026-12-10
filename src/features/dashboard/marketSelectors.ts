@@ -26,7 +26,8 @@ export interface Livermore30Snapshot {
  * against its generated listing price. Constituents remain stable per game seed.
  */
 export function selectLivermore30(state: SimulationControllerState): Livermore30Snapshot {
-  const movers = state.game.stocks.map((stock) => {
+  const primaryStocks = state.game.stocks.filter((stock) => stock.id < 30)
+  const movers = primaryStocks.map((stock) => {
     const quote = state.game.quotes.find((item) => item.stockId === stock.id)
     if (!quote) throw new Error(`Missing quote for stock ${stock.id}`)
     return {
@@ -39,7 +40,7 @@ export function selectLivermore30(state: SimulationControllerState): Livermore30
   const advancers = movers.filter((item) => item.changePercent > 0).length
   const decliners = movers.filter((item) => item.changePercent < 0).length
   const historyByTick = new Map<number, number[]>()
-  for (const stock of state.game.stocks) {
+  for (const stock of primaryStocks) {
     for (const candle of state.history[String(stock.id)] ?? []) {
       const returns = historyByTick.get(candle.startTick) ?? []
       returns.push((candle.close / stock.listingPrice - 1) * 100)

@@ -67,13 +67,15 @@ export function createQuotes(stocks: readonly Stock[]): Quote[] {
 /** Start of a new day: yesterday's price becomes prevClose, then the overnight gap hits. */
 export function openDay(
   stocks: readonly Stock[], quotes: readonly Quote[], rng: Rng, ctx: MarketContext = NEUTRAL_CONTEXT,
+  stockDrift: Readonly<Record<string, number>> = {},
 ): Quote[] {
   const shocks = drawShocks(rng)
   return quotes.map((q, i) => {
     const s = stocks[i]
     const z = blend(s, shocks, rng.normal())
     const sigma = s.annualVol * ctx.regimeVol
-    const r = sigma * Math.sqrt(GAP_VAR_SHARE * DT_DAY * q.volMult) * z
+    const economicDrift = stockDrift[String(s.id)] ?? 0
+    const r = economicDrift * GAP_VAR_SHARE * DT_DAY + sigma * Math.sqrt(GAP_VAR_SHARE * DT_DAY * q.volMult) * z
     const prevClose = q.price
     const c = applyCircuit(q.exact * Math.exp(r), prevClose, s.circuitBand, s.tickSize)
     const price = roundToTick(c.exact, s.tickSize)
@@ -84,7 +86,7 @@ export function openDay(
 /** Advance one minute. `minuteOfSession` is 0..374 (0 = 09:15). */
 export function stepTick(
   stocks: readonly Stock[], quotes: readonly Quote[], rng: Rng, minuteOfSession: number,
-  ctx: MarketContext = NEUTRAL_CONTEXT,
+  ctx: MarketContext = NEUTRAL_CONTEXT, stockDrift: Readonly<Record<string, number>> = {},
 ): Quote[] {
   const shocks = drawShocks(rng)
   const f = INTRADAY[Math.min(Math.max(minuteOfSession, 0), TRADING_MINUTES_PER_DAY - 1)]
@@ -93,7 +95,8 @@ export function stepTick(
     const z = blend(s, shocks, rng.normal())
     const sigma = s.annualVol * ctx.regimeVol
     const sd = sigma * Math.sqrt((1 - GAP_VAR_SHARE) * DT_TICK * q.volMult) * f
-    let r = (s.annualDrift + ctx.regimeDrift * s.beta - 0.5 * sigma * sigma) * DT_TICK + sd * z
+    const drift = s.annualDrift + ctx.regimeDrift * s.beta + (stockDrift[String(s.id)] ?? 0)
+    let r = (drift - 0.5 * sigma * sigma) * DT_TICK + sd * z
     if (rng.chance(s.jumpsPerYear * DT_TICK)) {
       r += (rng.chance(0.5) ? 1 : -1) * sigma * rng.range(0.1, 0.25)
     }
@@ -111,9 +114,10 @@ export function stepTick(
 /** Convenience: one full trading day (gap + 375 ticks). */
 export function runTradingDay(
   stocks: readonly Stock[], quotes: readonly Quote[], rng: Rng, ctx: MarketContext = NEUTRAL_CONTEXT,
+  stockDrift: Readonly<Record<string, number>> = {},
 ): Quote[] {
-  let q = openDay(stocks, quotes, rng, ctx)
-  for (let m = 0; m < TRADING_MINUTES_PER_DAY; m++) q = stepTick(stocks, q, rng, m, ctx)
+  let q = openDay(stocks, quotes, rng, ctx, stockDrift)
+  for (let m = 0; m < TRADING_MINUTES_PER_DAY; m++) q = stepTick(stocks, q, rng, m, ctx, stockDrift)
   return q
 }
  

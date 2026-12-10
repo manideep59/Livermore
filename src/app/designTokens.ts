@@ -8,5 +8,5 @@ export const designTokens = {
 } as const
 
 export type DashboardMode = 'minimal' | 'detailed'
-export type WorkspaceId = 'overview' | 'markets' | 'portfolio' | 'stock-analysis' | 'options' | 'simulator'
+export type WorkspaceId = 'overview' | 'markets' | 'portfolio' | 'stock-analysis' | 'options' | 'simulator' | 'economy'
 export type ChartPanelType = 'candlestick' | 'heatmap' | 'options-volatility' | 'portfolio-performance' | 'risk'

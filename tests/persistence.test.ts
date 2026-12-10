@@ -28,6 +28,17 @@ describe('controller integrity and snapshots', () => {
     expect(restored).toEqual(controller)
   })
 
+
+  it('adds the economic subsystem when restoring a legacy snapshot', () => {
+    const current = createInitialGameState('snapshot-legacy-economic', { stockCount: 30 })
+    const legacyGame = { ...current, economic: undefined }
+    const controller = createSimulationController(legacyGame)
+    const restored = restoreSimulationControllerState(serializeSimulationControllerState(controller))
+    expect(restored.game.economic?.companies).toHaveLength(30)
+    expect(restored.game.economic?.settings.mode).toBe('classic')
+    expect(restored.game.stocks).toEqual(current.stocks)
+  })
+
   it('round-trips a controller with options enabled', () => {
     const controller = enableControllerOptions(
       createSimulationController(createInitialGameState('snapshot-options')),

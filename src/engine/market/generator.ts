@@ -7,6 +7,8 @@ const PREFIXES = [
   'Banyan', 'Indus', 'Deccan', 'Malabar', 'Konkan', 'Nilgiri', 'Vindhya', 'Sahyadri', 'Kaveri', 'Aravali',
   'Narmada', 'Chambal', 'Godavari', 'Himadri', 'Tarang', 'Prism', 'Quantum', 'Falcon', 'Granite', 'Harbor',
   'Ironwood', 'Jasper', 'Lumen', 'Monsoon', 'Nexus', 'Opal', 'Pinnacle', 'Rivet', 'Summit', 'Tundra',
+  'Aster', 'Bravura', 'Crescent', 'Dharma', 'Echelon', 'Frontier', 'Garnet', 'Horizon', 'Indigo', 'Juniper',
+  'Keystone', 'Lumina', 'Mosaic', 'Northstar', 'Orchid', 'Paragon', 'Quarry', 'Redwood', 'Sterling', 'Trident',
 ]
  
 const SECTOR_CFG: Record<Sector, { vol: number; beta: [number, number]; suffixes: string[] }> = {
@@ -48,7 +50,7 @@ export function generateStocks(seed: string | number, count = 25): Stock[] {
   // Round-robin so every sector gets represented, then shuffle which stock gets which.
   const sectors = shuffle(Array.from({ length: count }, (_, i) => SECTORS[i % SECTORS.length]), rng)
  
-  return names.map((prefix, id) => {
+  const generated = names.map((prefix, id) => {
     const sector = sectors[id]
     const sc = SECTOR_CFG[sector]
     const u = rng.next()
@@ -70,5 +72,6 @@ export function generateStocks(seed: string | number, count = 25): Stock[] {
       jumpsPerYear: tc.jumps,
     }
   })
+  return generated.sort((a, b) => b.marketCapCr - a.marketCapCr).map((stock, id) => ({ ...stock, id }))
 }
  

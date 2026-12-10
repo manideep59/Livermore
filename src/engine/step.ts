@@ -24,6 +24,7 @@ import {
   restorePriceRng,
   type GameState,
 } from './state'
+import { processEconomicDay, processEconomicMinute } from './economy/engine'
 
 /**
  * Process exactly one simulated minute.
@@ -53,11 +54,14 @@ export function advanceMinutes(
   const rng = restorePriceRng(state)
 
   let quotes = state.quotes
+  let economic = state.economic
   let lastSessionDayIndex = state.lastSessionDayIndex
 
   for (let i = 0; i < minutes; i++) {
     const currentTick: Tick = state.tick + i
     const parts = tickToParts(currentTick)
+    if (economic && parts.dayIndex > economic.lastProcessedDay) economic = processEconomicDay(economic, currentTick)
+    if (economic) economic = processEconomicMinute(economic, currentTick)
 
     if (marketPhase(currentTick, state.calendarSeed) !== 'open') {
       continue
@@ -74,6 +78,7 @@ export function advanceMinutes(
           quotes,
           rng,
           state.marketContext,
+          economic?.marketDriftByStock,
         )
       }
 
@@ -88,6 +93,7 @@ export function advanceMinutes(
       rng,
       minuteOfSession,
       state.marketContext,
+      economic?.marketDriftByStock,
     )
   }
 
@@ -97,5 +103,6 @@ export function advanceMinutes(
     quotes,
     rngState: rng.getState(),
     lastSessionDayIndex,
+    economic,
   }
 }

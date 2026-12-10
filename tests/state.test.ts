@@ -10,13 +10,13 @@ import {
 } from '../src/engine/state'
 
 describe('game state', () => {
-  it('creates the default 25-stock game', () => {
+  it('creates the default 60-stock game', () => {
     const state = createInitialGameState('livermore-test')
 
     expect(state.version).toBe(1)
     expect(state.tick).toBe(DEFAULT_START_TICK)
-    expect(state.stocks).toHaveLength(25)
-    expect(state.quotes).toHaveLength(25)
+    expect(state.stocks).toHaveLength(60)
+    expect(state.quotes).toHaveLength(60)
   })
 
   it('is deterministic for the same seed', () => {

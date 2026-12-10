@@ -316,3 +316,62 @@
 .depth-disclaimer { margin: 10px 0 0; }
 @media (max-width: 640px) { .depth-book-grid { gap: 10px; } .depth-level { grid-template-columns: minmax(20px, 1fr) 66px 42px 18px; gap: 4px; font-size: 10px; } .depth-summary { gap: 6px; } .depth-summary b { font-size: 11px; } }
 .order-status.partially-filled { color: #5BC0BE; background: rgba(91,192,190,.12); }
+
+/* Step 10.9 — economic simulation workspace */
+.economy-workspace { display: flex; flex-direction: column; gap: 18px; }
+.economy-settings { padding: 20px; }
+.economy-control-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 16px 0; }
+.economy-control-grid label { display: flex; flex-direction: column; gap: 7px; color: var(--muted, #A8B3C7); font-size: 12px; }
+.economy-control-grid select { background: #0B132B; color: #E8EEF5; border: 1px solid #3A506B; border-radius: 8px; padding: 10px; }
+.economy-toggle-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.economy-toggle-grid label { display: flex; align-items: center; gap: 8px; padding: 10px; border: 1px solid rgba(168,179,199,.16); border-radius: 9px; color: #DCE5F0; font-size: 12px; }
+.economy-toggle-grid input { accent-color: #5BC0BE; }
+.economy-kpi-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.economy-two-column { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.economy-two-column > .panel, .economy-workspace > .panel { padding: 18px; min-width: 0; }
+.economy-news-list, .economy-event-list { display: flex; flex-direction: column; gap: 0; max-height: 520px; overflow: auto; }
+.economy-news-item, .economy-event-item { padding: 13px 0; border-bottom: 1px solid rgba(168,179,199,.12); }
+.economy-news-item:last-child, .economy-event-item:last-child { border-bottom: 0; }
+.economy-news-meta { display: flex; gap: 10px; align-items: center; text-transform: uppercase; font-size: 10px; letter-spacing: .07em; color: #A8B3C7; }
+.economy-news-item h3 { font-size: 14px; margin: 7px 0 5px; color: #E8EEF5; }
+.economy-news-item p { color: #A8B3C7; font-size: 12px; line-height: 1.5; margin: 0 0 6px; }
+.economy-news-item small, .economy-event-item span { color: #8290A5; font-size: 10px; }
+.importance-critical, .importance-high { color: #FF647C !important; }
+.importance-medium { color: #F6BD60 !important; }
+.economy-event-item { display: flex; flex-direction: column; gap: 8px; }
+.economy-event-item > div:first-child { display: flex; justify-content: space-between; gap: 12px; }
+.economy-event-item strong { font-size: 12px; font-weight: 600; color: #DCE5F0; }
+.event-severity, .health-track { display: inline-block; background: rgba(168,179,199,.16); height: 5px; border-radius: 10px; overflow: hidden; width: 100%; }
+.event-severity span { display: block; height: 100%; background: #F6BD60; border-radius: inherit; }
+.company-tier-heading { display: flex; justify-content: space-between; align-items: center; padding: 16px 0 9px; color: #DCE5F0; font-size: 13px; }
+.company-tier-heading span { color: #8290A5; font-size: 11px; }
+.economy-company-table { overflow-x: auto; }
+.economy-company-row { display: grid; grid-template-columns: minmax(150px, 1.5fr) repeat(6, minmax(100px, 1fr)); gap: 12px; align-items: center; padding: 9px 7px; border-top: 1px solid rgba(168,179,199,.1); min-width: 650px; font-size: 11px; color: #C6D0DE; }
+.economy-company-row.header { color: #8290A5; font-size: 10px; text-transform: uppercase; letter-spacing: .06em; }
+.economy-company-row > span:first-child { display: flex; flex-direction: column; gap: 3px; }
+.economy-company-row small { color: #8290A5; font-size: 9px; }
+.economy-company-row .health-track { width: 58px; vertical-align: middle; margin-right: 7px; }
+.health-track i { display: block; height: 100%; background: #35D07F; }
+.economy-network-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 9px; }
+.economy-network-edge { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; background: rgba(58,80,107,.18); border: 1px solid rgba(168,179,199,.1); border-radius: 8px; padding: 10px; font-size: 10px; color: #DCE5F0; }
+.economy-network-edge b { color: #5BC0BE; }
+.economy-network-edge small { flex-basis: 100%; color: #8290A5; }
+@media (max-width: 1000px) { .economy-toggle-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .economy-network-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 700px) { .economy-control-grid, .economy-kpi-grid, .economy-two-column { grid-template-columns: 1fr; } .economy-toggle-grid { grid-template-columns: 1fr; } .company-tier-heading { align-items: flex-start; flex-direction: column; gap: 4px; } }
+
+.economy-alert-strip { padding: 14px 18px; border-left: 3px solid #F6BD60; }
+.economy-alert-strip > div { display: flex; justify-content: space-between; gap: 12px; color: #DCE5F0; font-size: 12px; }
+.economy-alert-strip > div span, .economy-alert-strip p { color: #A8B3C7; font-size: 11px; }
+.economy-alert-strip ul { margin: 10px 0 0; padding-left: 18px; color: #F6BD60; font-size: 11px; line-height: 1.8; }
+
+.scenario-actions { display: flex; flex-wrap: wrap; gap: 9px; margin: 14px 0; }
+.scenario-result { display: flex; flex-direction: column; gap: 5px; padding: 12px; border-radius: 8px; background: rgba(91,192,190,.08); border: 1px solid rgba(91,192,190,.22); color: #DCE5F0; font-size: 12px; }
+.scenario-result span { color: #A8B3C7; font-size: 11px; }
+.economy-impact-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.economy-impact-list article { padding: 12px; border-radius: 8px; background: rgba(58,80,107,.16); }
+.economy-impact-list article > div { display: flex; justify-content: space-between; gap: 10px; font-size: 11px; color: #DCE5F0; }
+.economy-impact-list article > div span, .economy-impact-list small { color: #8290A5; font-size: 10px; }
+.economy-impact-list p { margin: 8px 0; color: #A8B3C7; font-size: 11px; line-height: 1.45; }
+@media (max-width: 700px) { .economy-impact-list { grid-template-columns: 1fr; } }
+
+.news-read-button { margin-left: auto; border: 0; background: transparent; color: #5BC0BE; font-size: 10px; cursor: pointer; }

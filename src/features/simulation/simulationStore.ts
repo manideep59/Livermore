@@ -16,6 +16,8 @@ import {
   type SimulationSpeed,
 } from '../../engine/controller'
 import { createInitialGameState } from '../../engine/state'
+import { updateEconomicSettings } from '../../engine/economy/engine'
+import type { EconomicSettings } from '../../engine/economy/types'
 import { createStopLossRule, createTakeProfitRule } from '../../engine/trading/automation'
 import type { ExecutionRequest } from '../../engine/trading/execution'
 import type { OptionContract } from '../../engine/options/contracts'
@@ -29,6 +31,8 @@ interface SimulationState {
   play: () => void
   pause: () => void
   setSpeed: (speed: SimulationSpeed) => void
+  updateEconomicSettings: (patch: Partial<EconomicSettings>) => void
+  markEconomicNewsRead: (articleId: string) => void
   placeOrder: (request: ExecutionRequest) => string
   cancelOrder: (orderId: string) => void
   addOcoProtection: (input: { stockId: number; quantity: number; stopLossPaise: number; targetPaise: number }) => void
@@ -43,7 +47,7 @@ export const useSimulationStore = create<SimulationState>((set, get) => ({
   initialized: false,
   initialize: (seed = 'livermore-demo-v1') => {
     if (get().initialized) return
-    const game = createInitialGameState(seed, { stockCount: 30 })
+    const game = createInitialGameState(seed, { stockCount: 60 })
     const controller = enableControllerOptions(createSimulationController(game))
     set({ controller, initialized: true })
   },
@@ -61,6 +65,17 @@ export const useSimulationStore = create<SimulationState>((set, get) => ({
   setSpeed: (speed) => set((state) => state.controller
     ? { controller: { ...state.controller, speed } }
     : {}),
+  updateEconomicSettings: (patch) => set((state) => {
+    const current = state.controller
+    if (!current?.game.economic) return {}
+    return { controller: { ...current, game: { ...current.game, economic: updateEconomicSettings(current.game.economic, patch) } } }
+  }),
+  markEconomicNewsRead: (articleId) => set((state) => {
+    const current = state.controller
+    if (!current?.game.economic) return {}
+    const economic = { ...current.game.economic, news: current.game.economic.news.map((article) => article.id === articleId ? { ...article, read: true } : article) }
+    return { controller: { ...current, game: { ...current.game, economic } } }
+  }),
   placeOrder: (request) => {
     const current = get().controller
     if (!current) throw new Error('Simulation is not initialised')
