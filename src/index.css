@@ -125,3 +125,29 @@
 .portfolio-footnote{font-size:11px;color:#8191A8;text-align:center}
 @media(max-width:900px){.portfolio-stat-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.portfolio-value-card{align-items:flex-start;flex-direction:column}.portfolio-value-meta{width:100%}.portfolio-lower-grid{grid-template-columns:1fr}}
 @media(max-width:560px){.portfolio-stat-grid{grid-template-columns:1fr}.portfolio-tabs{align-items:flex-start;flex-direction:column}}
+
+
+/* Step 10.5 — portfolio performance, risk and unified account analytics */
+.portfolio-chart-wrap { width: 100%; min-width: 0; }
+.portfolio-chart-wrap svg, .portfolio-section > svg { display:block; width:100%; height:auto; min-height:150px; }
+.portfolio-equity-line { fill:none; stroke:#5BC0BE; stroke-width:3; stroke-linecap:round; stroke-linejoin:round; }
+.portfolio-drawdown-line { fill:none; stroke:#FF647C; stroke-width:2.5; stroke-linecap:round; stroke-linejoin:round; }
+.chart-grid-line { stroke:rgba(168,179,199,.2); stroke-dasharray:5 5; }
+.portfolio-chart-meta { display:flex; justify-content:space-between; gap:12px; color:var(--text-secondary,#A8B3C7); font-size:12px; flex-wrap:wrap; }
+.portfolio-performance-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin-top:18px; padding-top:16px; border-top:1px solid rgba(168,179,199,.14); }
+.portfolio-performance-grid > div { display:flex; flex-direction:column; gap:6px; min-width:0; }
+.portfolio-performance-grid span { color:var(--text-secondary,#A8B3C7); font-size:12px; }
+.portfolio-performance-grid strong { font-size:15px; }
+.risk-metric-list { display:grid; gap:12px; margin:8px 0 16px; }
+.risk-metric-list > div { display:flex; justify-content:space-between; gap:12px; align-items:center; }
+.risk-metric-list span { color:var(--text-secondary,#A8B3C7); font-size:13px; }
+.risk-metric-list b { text-align:right; font-variant-numeric:tabular-nums; }
+.daily-pnl-row { display:grid; grid-template-columns:62px minmax(60px,1fr) minmax(92px,auto); gap:10px; align-items:center; margin:12px 0; font-size:12px; }
+.daily-pnl-track { height:7px; background:rgba(168,179,199,.12); border-radius:8px; overflow:hidden; }
+.daily-pnl-track span { display:block; height:100%; border-radius:8px; }
+.daily-pnl-track .gain { background:#35D07F; }
+.daily-pnl-track .loss { background:#FF647C; }
+@media (max-width:760px) {
+  .portfolio-performance-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .risk-metric-list > div { align-items:flex-start; }
+}

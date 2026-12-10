@@ -2,11 +2,13 @@ import { useEffect, useMemo, useRef } from 'react'
 import {
   CandlestickSeries,
   createChart,
+  createSeriesMarkers,
   HistogramSeries,
   LineSeries,
   type IChartApi,
   type ISeriesApi,
   type SeriesType,
+  type SeriesMarker,
   type UTCTimestamp,
 } from 'lightweight-charts'
 import { getChartCandles } from '../../engine/market/history'
@@ -107,6 +109,33 @@ export function InteractiveCandlestickChart({ panel, state, onConfigChange }: {
       time: chartTime(candle.startTick), open: candle.open, high: candle.high,
       low: candle.low, close: candle.close,
     })))
+    const markerForTrade = (tick: number, side: 'buy' | 'sell', label: string): SeriesMarker<UTCTimestamp> | null => {
+      let matchedTick: number | undefined
+      for (const candle of candles) {
+        if (candle.startTick <= tick) matchedTick = candle.startTick
+        else break
+      }
+      if (matchedTick === undefined) return null
+      return {
+        time: chartTime(matchedTick),
+        position: side === 'buy' ? 'belowBar' : 'aboveBar',
+        color: side === 'buy' ? '#35D07F' : '#FF647C',
+        shape: side === 'buy' ? 'arrowUp' : 'arrowDown',
+        text: label,
+      }
+    }
+    const stockMarkers = state.tradingAccount.ledger
+      .filter((trade) => String(trade.stockId) === String(selectedStock?.id))
+      .map((trade) => markerForTrade(trade.executedAt, trade.side, `${trade.side.toUpperCase()} ${trade.quantity}`))
+    const optionMarkers = (state.optionsAccount?.optionTradeLedger ?? []).flatMap((trade) => {
+      const position = state.optionsAccount?.optionPositions.find((item) => item.contract.id === trade.contractId)
+      if (!position || String(position.contract.underlyingStockId) !== String(selectedStock?.id)) return []
+      const side = trade.action === 'open-long' || trade.action === 'close-short' ? 'buy' : 'sell'
+      const marker = markerForTrade(trade.executedAtTick, side, `OPT ${side.toUpperCase()} ${trade.lots}L`)
+      return marker ? [marker] : []
+    })
+    const tradeMarkers = [...stockMarkers, ...optionMarkers].filter((marker): marker is SeriesMarker<UTCTimestamp> => marker !== null)
+    createSeriesMarkers(candleSeries, tradeMarkers)
     volumeSeries.setData(candles.map((candle) => ({
       time: chartTime(candle.startTick), value: candle.volume,
       color: candle.close >= candle.open ? 'rgba(53,208,127,.35)' : 'rgba(255,100,124,.35)',
@@ -156,7 +185,7 @@ export function InteractiveCandlestickChart({ panel, state, onConfigChange }: {
     }
     if (visibleRange) chart.timeScale().setVisibleLogicalRange(visibleRange)
     else chart.timeScale().fitContent()
-  }, [candles, analytics, macd, enabled])
+  }, [candles, analytics, macd, enabled, state.tradingAccount.ledger, state.optionsAccount, selectedStock?.id])
 
   const toggleIndicator = (indicator: ChartIndicator) => {
     onConfigChange({ indicators: enabled.includes(indicator)
