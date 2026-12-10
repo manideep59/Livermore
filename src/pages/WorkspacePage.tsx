@@ -6,6 +6,7 @@ import { useSimulationStore } from '../features/simulation/simulationStore'
 import { selectLivermore30 } from '../features/dashboard/marketSelectors'
 import { MarketAnalyticsPanel } from '../components/dashboard/MarketAnalyticsPanel'
 import { PortfolioWorkspace } from '../components/portfolio/PortfolioWorkspace'
+import { TradingWorkspace } from '../components/trading/TradingWorkspace'
 
 const chartTypes: { type: ChartPanelType; label: string }[] = [
   { type: 'candlestick', label: 'Candlestick' }, { type: 'heatmap', label: 'Market heatmap' },
@@ -29,6 +30,8 @@ export function WorkspacePage({ workspace, onExpand }: { workspace: WorkspaceId;
   const [showPanelSettings, setShowPanelSettings] = useState(false)
   const [draggedPanelId, setDraggedPanelId] = useState<string | null>(null)
   const panels = useMemo(() => workspaces[0]?.panels.filter((panel) => panel.visible && (mode === 'minimal' ? minimalPanels : detailedPanels).includes(panel.id)) ?? [], [workspaces, mode, minimalPanels, detailedPanels])
+
+  if (workspace === 'simulator') return <TradingWorkspace />
 
   if (workspace === 'portfolio') return controller ? <PortfolioWorkspace state={controller} onExplore={() => window.dispatchEvent(new CustomEvent('livermore:navigate', { detail: 'markets' }))} /> : <main className="page-content"><p className="muted">Initialising your simulated account…</p></main>
 
