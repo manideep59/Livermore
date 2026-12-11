@@ -37,6 +37,8 @@ export interface OptionStrategyPlan {
   status: OptionStrategyStatus
   legs: OptionStrategyLeg[]
   recoveryReason?: string
+  /** Filled lots already flattened by an explicit recovery operation, keyed by leg ID. */
+  recoveredLotsByLeg?: Record<string, number>
   updatedAt: Tick
 }
 
@@ -124,5 +126,9 @@ export function markOptionStrategyLegTerminal(
 
 export function getOptionStrategyRecoveryLegs(plan: OptionStrategyPlan): OptionStrategyLeg[] {
   if (plan.status !== 'recovery-required') return []
-  return plan.legs.filter((leg) => leg.filledLots > 0)
+  return plan.legs.flatMap((leg) => {
+    const recoveredLots = plan.recoveredLotsByLeg?.[leg.id] ?? 0
+    const remainingLots = Math.max(0, leg.filledLots - recoveredLots)
+    return remainingLots > 0 ? [{ ...leg, filledLots: remainingLots }] : []
+  })
 }

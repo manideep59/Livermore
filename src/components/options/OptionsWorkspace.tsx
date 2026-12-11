@@ -16,6 +16,7 @@ import { InteractiveCandlestickChart } from '../dashboard/InteractiveCandlestick
 import type { ChartPanelConfig } from '../../features/dashboard/dashboardStore'
 import { generateMarketDepth } from '../../engine/market/depth'
 import { MarketDepthPanel } from '../market/MarketDepthPanel'
+import { createOptionStrategyPlan } from '../../engine/trading/optionsStrategyAutomation'
 
 type TicketAction = 'open-long' | 'open-short' | 'close-long' | 'close-short'
 type OrderMode = 'market' | 'limit'
@@ -108,6 +109,8 @@ export function OptionsWorkspace() {
   const cancelOptionOrder = useSimulationStore((state) => state.cancelOptionOrder)
   const modifyOptionOrder = useSimulationStore((state) => state.modifyOptionOrder)
   const executeOptionMarketTrade = useSimulationStore((state) => state.executeOptionMarketTrade)
+  const submitOptionStrategyPlan = useSimulationStore((state) => state.submitOptionStrategyPlan)
+  const recoverOptionStrategyPlan = useSimulationStore((state) => state.recoverOptionStrategyPlan)
   const [underlyingId, setUnderlyingId] = useState(0)
   const [expiryDay, setExpiryDay] = useState<number | null>(null)
   const [selectedContractId, setSelectedContractId] = useState('')
@@ -121,6 +124,8 @@ export function OptionsWorkspace() {
   const [editingOrderPrice, setEditingOrderPrice] = useState('')
   const [activeTab, setActiveTab] = useState<'positions' | 'orders' | 'trades' | 'strategies'>('positions')
   const [strategyId, setStrategyId] = useState('long-call')
+  const [strategyNameInput, setStrategyNameInput] = useState('Options strategy')
+  const [strategyLotsInput, setStrategyLotsInput] = useState('1')
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
 
@@ -243,6 +248,37 @@ export function OptionsWorkspace() {
     }
   }
 
+  const submitMultiLegStrategy = () => {
+    setNotice('')
+    setError('')
+    try {
+      if (!chain || strategyLegs.length < 2) throw new Error('Choose a multi-leg strategy with at least two available contracts.')
+      if (!strategyNameInput.trim()) throw new Error('Enter a strategy name.')
+      const strategyLots = Number(strategyLotsInput)
+      if (!Number.isSafeInteger(strategyLots) || strategyLots <= 0) throw new Error('Strategy lots must be a positive whole number.')
+      const plan = createOptionStrategyPlan({
+        id: `OPT-STR-${controller.game.tick}-${(controller.advancedTrading?.optionStrategyPlans.length ?? 0) + 1}`,
+        name: strategyNameInput.trim(),
+        createdAt: controller.game.tick,
+        legs: strategyLegs.map((leg, index) => {
+          const contract = contracts.find((item) => item.optionType === leg.optionType && item.strikePricePaise === leg.strikePricePaise)
+          if (!contract) throw new Error(`Contract unavailable for ${leg.optionType} ${leg.strikePricePaise}`)
+          return {
+            id: `LEG-${index + 1}`,
+            contract,
+            side: leg.side === 'long' ? 'buy' as const : 'short' as const,
+            lots: strategyLots,
+            limitPricePaise: leg.premiumPaise,
+          }
+        }),
+      })
+      submitOptionStrategyPlan(plan)
+      setNotice(`Multi-leg strategy "${plan.name}" submitted. Each leg is independently matched; monitor partial fills and recovery status below.`)
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Unable to submit multi-leg strategy.')
+    }
+  }
+
   const markPosition = (position: typeof openPositions[number]) => {
     const underlying = controller.game.quotes.find((quote) => quote.stockId === position.contract.underlyingStockId)
     const underlyingStock = controller.game.stocks.find((item) => item.id === position.contract.underlyingStockId)
@@ -346,7 +382,21 @@ export function OptionsWorkspace() {
         <div className="strategy-builder-controls"><label>Strategy<select value={strategyId} onChange={(event) => setStrategyId(event.target.value)}>{OPTION_STRATEGIES.map((strategy) => <option key={strategy.id} value={strategy.id}>{strategy.label}</option>)}</select></label><p className="muted small">{OPTION_STRATEGIES.find((strategy) => strategy.id === strategyId)?.description}</p></div>
         <div className="strategy-legs">{strategyLegs.map((leg, index) => <span key={`${leg.optionType}-${leg.strikePricePaise}-${index}`} className="strategy-leg">{leg.side.toUpperCase()} {leg.optionType} {moneyPaise(leg.strikePricePaise)} · {moneyPaise(leg.premiumPaise)}</span>)}</div>
         <StrategyPayoff legs={strategyLegs} spotPricePaise={spotPaise}/>
-        <p className="muted small">Strategy builder is currently an analysis and payoff-planning tool. Multi-leg atomic strategy execution is not enabled by the order engine.</p>
+        <div className="strategy-builder-fields">
+          <label className="terminal-field">Strategy name<input value={strategyNameInput} onChange={(event) => setStrategyNameInput(event.target.value)}/></label>
+          <label className="terminal-field">Lots per leg<input type="number" min="1" step="1" value={strategyLotsInput} onChange={(event) => setStrategyLotsInput(event.target.value)}/></label>
+          <button className="secondary-button" onClick={submitMultiLegStrategy}>Submit multi-leg strategy</button>
+        </div>
+        <p className="muted small">Legs are submitted as separate limit orders, not an atomic exchange combo. One leg may fill before another; use the recovery controls if the plan becomes unbalanced.</p>
+        {controller.advancedTrading?.optionStrategyPlans.map((plan) => <div className="panel" key={plan.id}>
+          <div className="panel-heading"><div><h3>{plan.name}</h3><p>{plan.id} · {plan.status.toUpperCase()} · updated {formatIST(plan.updatedAt)}</p></div></div>
+          <div className="strategy-legs">{plan.legs.map((leg) => <span className="strategy-leg" key={leg.id}>{leg.id}: {leg.side.toUpperCase()} {leg.contract.optionType} {moneyPaise(leg.contract.strikePricePaise)} · {leg.filledLots}/{leg.lots} lots · {leg.status}</span>)}</div>
+          {plan.recoveryReason && <p className="terminal-error">{plan.recoveryReason}</p>}
+          {(plan.status === 'working' || plan.status === 'partially-filled' || plan.status === 'recovery-required') && <div className="strategy-builder-fields">
+            <button className="secondary-button" onClick={() => { try { recoverOptionStrategyPlan(plan.id, 'cancel'); setNotice(`Remaining orders cancelled for ${plan.name}. Check whether any filled exposure needs unwinding.`); setError('') } catch (caught) { setError(caught instanceof Error ? caught.message : 'Unable to cancel strategy legs.') } }}>Cancel remaining legs</button>
+            {plan.status === 'recovery-required' && <button className="secondary-button" onClick={() => { try { recoverOptionStrategyPlan(plan.id, 'unwind'); setNotice(`Recovery attempt completed or updated for ${plan.name}. Review the latest plan status.`); setError('') } catch (caught) { setError(caught instanceof Error ? caught.message : 'Unable to unwind strategy exposure.') } }}>Unwind filled exposure</button>}
+          </div>}
+        </div>)}
       </div>}
     </section>
     <p className="muted small options-disclaimer">Educational simulation only. Black–Scholes assumes European exercise and no dividends. Risk-free rate is a configurable simulation assumption. The spread, volatility and lot-size conventions are model inputs, not live exchange quotes or investment recommendations.</p>

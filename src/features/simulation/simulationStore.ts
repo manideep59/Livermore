@@ -19,6 +19,10 @@ import {
   setControllerStrategyEnabled,
   addControllerConditionalEntry,
   addControllerScheduledExit,
+  cancelControllerConditionalEntry,
+  cancelControllerScheduledExit,
+  updateControllerStrategy,
+  recoverControllerOptionStrategyPlan,
   addControllerOptionStrategyPlan,
   submitControllerOptionStrategyPlan,
 } from '../../engine/controller'
@@ -54,6 +58,10 @@ interface SimulationState {
   executeOptionMarketTrade: (input: Omit<ControllerOptionTradeRequest, 'tradeId'> & { action: OptionTradeAction }) => string
   addStrategy: (strategy: StrategyDefinition) => void
   setStrategyEnabled: (strategyId: string, enabled: boolean) => void
+  updateStrategy: (strategy: StrategyDefinition) => void
+  cancelConditionalEntry: (ruleId: string) => void
+  cancelScheduledExit: (ruleId: string) => void
+  recoverOptionStrategyPlan: (planId: string, action: 'cancel' | 'unwind') => void
   addConditionalEntry: (rule: ConditionalEntryRule) => void
   addScheduledExit: (rule: ScheduledExitRule) => void
   addOptionStrategyPlan: (plan: OptionStrategyPlan) => void
@@ -142,6 +150,26 @@ export const useSimulationStore = create<SimulationState>((set, get) => ({
     const current = get().controller
     if (!current) throw new Error('Simulation is not initialised')
     set({ controller: setControllerStrategyEnabled(current, strategyId, enabled) })
+  },
+  updateStrategy: (strategy) => {
+    const current = get().controller
+    if (!current) throw new Error('Simulation is not initialised')
+    set({ controller: updateControllerStrategy(current, strategy) })
+  },
+  cancelConditionalEntry: (ruleId) => {
+    const current = get().controller
+    if (!current) throw new Error('Simulation is not initialised')
+    set({ controller: cancelControllerConditionalEntry(current, ruleId) })
+  },
+  cancelScheduledExit: (ruleId) => {
+    const current = get().controller
+    if (!current) throw new Error('Simulation is not initialised')
+    set({ controller: cancelControllerScheduledExit(current, ruleId) })
+  },
+  recoverOptionStrategyPlan: (planId, action) => {
+    const current = get().controller
+    if (!current) throw new Error('Simulation is not initialised')
+    set({ controller: recoverControllerOptionStrategyPlan(current, planId, action) })
   },
   addConditionalEntry: (rule) => {
     const current = get().controller

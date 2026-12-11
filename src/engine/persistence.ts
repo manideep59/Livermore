@@ -265,7 +265,8 @@ export function assertValidSimulationControllerState(
         || !position.positionId.trim() || positionIds.has(position.positionId)
         || !isRecord(position.contract) || typeof position.contract.id !== 'string'
         || !['long', 'short'].includes(String(position.side))
-        || !Number.isSafeInteger(position.lots) || position.lots <= 0
+        || !Number.isSafeInteger(position.lots) || position.lots < 0
+        || (position.status !== 'closed' && position.lots === 0)
         || !['open', 'settled', 'closed'].includes(String(position.status))) {
         throw new Error('Options account contains an invalid or duplicate position')
       }

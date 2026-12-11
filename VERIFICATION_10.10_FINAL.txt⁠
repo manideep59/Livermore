@@ -1,0 +1,57 @@
+Livermore Step 10.10 — Final Integration Candidate
+Baseline: Livermore(20261211-083842).zip
+
+REPLACED FILES
+- src/engine/controller.ts
+- src/engine/persistence.ts
+- src/engine/trading/optionsStrategyAutomation.ts
+- src/engine/trading/advancedTradingState.ts
+- src/features/simulation/simulationStore.ts
+- src/components/trading/AdvancedTradingPanel.tsx
+- src/components/options/OptionsWorkspace.tsx
+- README.md
+
+NEW FILES
+- tests/step-10.10-final-integration.test.ts
+- VERIFICATION_10.10_FINAL.txt
+- FILE_MANIFEST_10.10_FINAL.txt
+
+IMPLEMENTATION
+- Added marked long-option value and short-option liability to risk equity.
+- Added gross marked option exposure to portfolio exposure checks.
+- Added option limit-order charge reservations, including charge reservation on BUY premium, SHORT margin and SELL-side closing orders.
+- Kept charge reserve estimates tied to immutable order limit prices so they remain stable as quotes change.
+- Prevented transaction-charge configuration changes while stock or options orders are pending/partially filled, avoiding stale reservations.
+- Added explicit options strategy recovery: cancel remaining legs, optionally unwind filled long/short positions, and persist recovered lots by leg to prevent duplicate recovery on retries.
+- Updated persistence validation to accept closed option positions with zero remaining lots.
+- Added UI controls for multi-condition AND/OR stock strategies, editing, enable/pause, conditional entries, scheduled exits, risk limits and complete equity/options charge assumptions.
+- Added visual multi-leg options strategy submission and recovery controls. Legs remain independent limit orders, not atomic exchange combo orders.
+
+VERIFICATION PERFORMED IN INSPECTION ENVIRONMENT
+- Passed: TypeScript application project check (`tsc -p tsconfig.app.json --noEmit`).
+- Passed: Type-check of all test files using the installed Vitest type declarations.
+- Passed: Engine runtime smoke checks after transpiling the pure engine to CommonJS:
+  * marked option exposure contributes to equity and gross exposure;
+  * option BUY fee reserve is included and passes order-integrity validation;
+  * recovery unwinds an open long option position;
+  * recovered-lot metadata survives controller snapshot serialization/restoration.
+
+NOT RUN IN INSPECTION ENVIRONMENT
+- Vitest could not start because the archive's optional native Rolldown binding is Windows-specific and the inspection runtime is Linux.
+- Oxlint could not start because the archive's Oxlint native binding is Windows-specific.
+- Vite production build was not run for the same native dependency/platform limitation.
+
+LOCAL ACCEPTANCE REQUIRED
+Run on the user's Windows development environment:
+1. npx tsc -p tsconfig.app.json --noEmit
+2. npm test -- tests/step-10.10-final-integration.test.ts
+3. npm test
+4. npm run lint
+5. npm run build
+
+Then manually test the Trading and Options workspaces, including conditional-entry cancellation, scheduled-exit cancellation, multi-leg option submission, partial-fill recovery, fee reservations, risk settings and save/restore.
+
+LIMITATIONS
+- Multi-leg option legs execute as separate limit orders and are not atomic.
+- Recovery is user-initiated; it may remain recovery-required if the contract has expired, quotes are unavailable, or a close cannot be funded.
+- All fees, quotes, liquidity and market execution remain synthetic simulation assumptions, not live exchange data.

@@ -151,9 +151,9 @@ export interface SimulationControllerState {
   optionsConfig?: ControllerOptionsConfig
   /** Pending and historical option limit orders for this game profile. */
   optionOrders?: ControllerOptionOrder[]
-  /** Buy-order premium reservations, keyed by option order ID. */
+  /** Buy premium and SELL-side fee reservations, keyed by option order ID. */
   reservedOptionCashByOrder?: Record<string, number>
-  /** Pending short-order margin reservations, keyed by option order ID. */
+  /** Pending short margin plus estimated transaction-charge reservations, keyed by option order ID. */
   reservedOptionMarginByOrder?: Record<string, number>
   /** Step 10.10 strategy, risk, charge and equity records. */
   advancedTrading?: AdvancedTradingState
@@ -203,7 +203,7 @@ function syncTradingAccount(
   }
 }
 
-function getControllerRiskContext(
+export function getControllerRiskContext(
   state: SimulationControllerState,
   proposedTradeNotionalPaise: number,
 ) {
@@ -212,10 +212,25 @@ function getControllerRiskContext(
     if (!quote) return sum
     return sum + holding.quantity * rupeesToPaise(quote.price)
   }, 0)
-  const optionExposurePaise = (state.optionsAccount?.optionPositions ?? [])
-    .filter((position) => position.status === 'open')
-    .reduce((sum, position) => sum + (position.marginReservedPaise ?? 0), 0)
-  const equityPaise = Math.max(1, state.tradingAccount.wallet.cashBalancePaise + stockMarketValuePaise)
+  let optionMarketValuePaise = 0
+  let optionGrossExposurePaise = 0
+  for (const position of state.optionsAccount?.optionPositions ?? []) {
+    if (position.status !== 'open') continue
+    const quote = getControllerOptionQuote(state, position.contract)
+    if (quote.status !== 'active') continue
+    const quantity = position.lots * position.contract.lotSize
+    const marketValue = quantity * quote.premiumPaise
+    if (!Number.isSafeInteger(quantity) || !Number.isSafeInteger(marketValue)) {
+      throw new RangeError(`Option exposure exceeds safe integer limits: ${position.positionId}`)
+    }
+    optionGrossExposurePaise += marketValue
+    optionMarketValuePaise += position.side === 'long' ? marketValue : -marketValue
+    if (!Number.isSafeInteger(optionGrossExposurePaise) || !Number.isSafeInteger(optionMarketValuePaise)) {
+      throw new RangeError('Combined option exposure exceeds safe integer limits')
+    }
+  }
+  const equityPaise = state.tradingAccount.wallet.cashBalancePaise + stockMarketValuePaise + optionMarketValuePaise
+  if (!Number.isSafeInteger(equityPaise) || equityPaise <= 0) throw new RangeError('Portfolio equity must be a positive safe integer')
   const dayIndex = tickToParts(state.game.tick).dayIndex
   const daySnapshots = (state.advancedTrading?.equitySnapshots ?? []).filter((snapshot) => tickToParts(snapshot.tick).dayIndex === dayIndex)
   const dailyPnlPaise = daySnapshots.length
@@ -228,7 +243,7 @@ function getControllerRiskContext(
   return {
     equityPaise,
     dailyPnlPaise,
-    currentExposurePaise: stockMarketValuePaise + optionExposurePaise,
+    currentExposurePaise: stockMarketValuePaise + optionGrossExposurePaise,
     proposedTradeNotionalPaise,
     openPositions,
     openOrders,
@@ -670,6 +685,28 @@ function getControllerShortOrderMargin(
  * Place a limit order for a long option. BUY locks the maximum premium;
  * SELL reserves lots from an existing long position.
  */
+function estimateOptionOrderChargeReserve(
+  state: SimulationControllerState,
+  side: ControllerOptionOrderSide,
+  contract: OptionContract,
+  lots: number,
+  limitPricePaise: number,
+): number {
+  const quantity = lots * contract.lotSize
+  if (!Number.isSafeInteger(quantity)) throw new RangeError('Option order quantity exceeds safe integer limits')
+  // Use the immutable limit price so reservation integrity remains stable
+  // while the underlying and theoretical option quote move between ticks.
+  const notionalPaise = quantity * limitPricePaise
+  if (!Number.isSafeInteger(notionalPaise)) throw new RangeError('Option charge reserve exceeds safe integer limits')
+  const config = state.advancedTrading?.chargeConfig ?? DEFAULT_TRANSACTION_CHARGE_CONFIG
+  return calculateTransactionCharges({
+    instrument: 'option',
+    side: side === 'buy' ? 'buy' : 'sell',
+    notionalPaise,
+    config,
+  }).totalPaise
+}
+
 export function placeControllerOptionOrder(
   state: SimulationControllerState,
   request: {
@@ -716,9 +753,11 @@ export function placeControllerOptionOrder(
   let optionsAccount = state.optionsAccount
   const reservations = { ...(state.reservedOptionCashByOrder ?? {}) }
   const marginReservations = { ...(state.reservedOptionMarginByOrder ?? {}) }
+  const chargeReserve = estimateOptionOrderChargeReserve(state, request.side, request.contract, request.lots, request.limitPricePaise)
   if (request.side === 'buy') {
-    const reserveAmount = quantity * request.limitPricePaise
-    if (!Number.isSafeInteger(reserveAmount)) throw new Error('Option order value exceeds safe integer limits')
+    const premiumReserve = quantity * request.limitPricePaise
+    const reserveAmount = premiumReserve + chargeReserve
+    if (!Number.isSafeInteger(premiumReserve) || !Number.isSafeInteger(reserveAmount)) throw new Error('Option order value exceeds safe integer limits')
     optionsAccount = { ...optionsAccount, wallet: reserveCash(optionsAccount.wallet, reserveAmount) }
     reservations[request.orderId] = reserveAmount
   } else if (request.side === 'sell') {
@@ -730,15 +769,17 @@ export function placeControllerOptionOrder(
     const alreadyReserved = (state.optionOrders ?? []).filter((order) =>
       isOpenOptionOrderStatus(order.status) && order.side === 'sell' && order.positionId === request.positionId)
       .reduce((total, order) => total + order.remainingLots, 0)
-    if (alreadyReserved + request.lots > target.lots) {
-      throw new Error('Insufficient unreserved long option lots')
+    if (alreadyReserved + request.lots > target.lots) throw new Error('Insufficient unreserved long option lots')
+    if (chargeReserve > 0) {
+      optionsAccount = { ...optionsAccount, wallet: reserveCash(optionsAccount.wallet, chargeReserve) }
+      reservations[request.orderId] = chargeReserve
     }
   } else {
-    const marginAmount = getControllerShortOrderMargin(
-      state, request.contract, request.lots, request.orderId, request.positionId,
-    )
-    optionsAccount = { ...optionsAccount, wallet: reserveCash(optionsAccount.wallet, marginAmount) }
-    marginReservations[request.orderId] = marginAmount
+    const marginAmount = getControllerShortOrderMargin(state, request.contract, request.lots, request.orderId, request.positionId)
+    const reserveAmount = marginAmount + chargeReserve
+    if (!Number.isSafeInteger(reserveAmount)) throw new Error('Option margin and charge reservation exceeds safe integer limits')
+    optionsAccount = { ...optionsAccount, wallet: reserveCash(optionsAccount.wallet, reserveAmount) }
+    marginReservations[request.orderId] = reserveAmount
   }
 
   const order: ControllerOptionOrder = {
@@ -796,28 +837,24 @@ export function modifyControllerOptionOrder(
 
   if (target.side === 'buy') {
     const oldReservation = cashReservations[orderId] ?? 0
-    const newReservation = quantity * limitPricePaise
-    if (!Number.isSafeInteger(newReservation)) throw new Error('Option order value exceeds safe integer limits')
-    if (oldReservation > 0) {
-      optionsAccount = { ...optionsAccount, wallet: releaseReservedCash(optionsAccount.wallet, oldReservation) }
-    }
+    const premiumReserve = quantity * limitPricePaise
+    const chargeReserve = estimateOptionOrderChargeReserve(state, target.side, target.contract, lots, limitPricePaise)
+    const newReservation = premiumReserve + chargeReserve
+    if (!Number.isSafeInteger(premiumReserve) || !Number.isSafeInteger(newReservation)) throw new Error('Option order value exceeds safe integer limits')
+    if (oldReservation > 0) optionsAccount = { ...optionsAccount, wallet: releaseReservedCash(optionsAccount.wallet, oldReservation) }
     optionsAccount = { ...optionsAccount, wallet: reserveCash(optionsAccount.wallet, newReservation) }
     cashReservations[orderId] = newReservation
   } else if (target.side === 'short') {
     const oldReservation = marginReservations[orderId] ?? 0
-    if (oldReservation > 0) {
-      optionsAccount = { ...optionsAccount, wallet: releaseReservedCash(optionsAccount.wallet, oldReservation) }
-    }
+    if (oldReservation > 0) optionsAccount = { ...optionsAccount, wallet: releaseReservedCash(optionsAccount.wallet, oldReservation) }
     delete marginReservations[orderId]
     const stateWithoutOwnReservation: SimulationControllerState = {
-      ...state,
-      optionsAccount,
-      tradingAccount: optionsAccount,
-      reservedOptionMarginByOrder: marginReservations,
+      ...state, optionsAccount, tradingAccount: optionsAccount, reservedOptionMarginByOrder: marginReservations,
     }
-    const newReservation = getControllerShortOrderMargin(
-      stateWithoutOwnReservation, target.contract, lots, orderId, target.positionId,
-    )
+    const marginReserve = getControllerShortOrderMargin(stateWithoutOwnReservation, target.contract, lots, orderId, target.positionId)
+    const chargeReserve = estimateOptionOrderChargeReserve(stateWithoutOwnReservation, target.side, target.contract, lots, limitPricePaise)
+    const newReservation = marginReserve + chargeReserve
+    if (!Number.isSafeInteger(newReservation)) throw new Error('Option margin and charge reservation exceeds safe integer limits')
     optionsAccount = { ...optionsAccount, wallet: reserveCash(optionsAccount.wallet, newReservation) }
     marginReservations[orderId] = newReservation
   } else {
@@ -832,6 +869,14 @@ export function modifyControllerOptionOrder(
       .reduce((total, order) => total + order.remainingLots, 0)
     if (reservedByOtherOrders + lots > position.lots) {
       throw new Error('Insufficient unreserved long option lots')
+    }
+    const oldReservation = cashReservations[orderId] ?? 0
+    if (oldReservation > 0) optionsAccount = { ...optionsAccount, wallet: releaseReservedCash(optionsAccount.wallet, oldReservation) }
+    delete cashReservations[orderId]
+    const chargeReserve = estimateOptionOrderChargeReserve(state, target.side, target.contract, lots, limitPricePaise)
+    if (chargeReserve > 0) {
+      optionsAccount = { ...optionsAccount, wallet: reserveCash(optionsAccount.wallet, chargeReserve) }
+      cashReservations[orderId] = chargeReserve
     }
   }
 
@@ -916,17 +961,20 @@ export function assertControllerOptionOrderIntegrity(state: SimulationController
       throw new Error(`Terminal option order retains a reservation: ${order.id}`)
     }
     if (isOpenOptionOrderStatus(order.status) && order.side === 'buy') {
-      const expected = order.remainingLots * order.contract.lotSize * order.limitPricePaise
+      const premium = order.remainingLots * order.contract.lotSize * order.limitPricePaise
+      const fees = estimateOptionOrderChargeReserve(state, order.side, order.contract, order.remainingLots, order.limitPricePaise)
+      const expected = premium + fees
       if (!Number.isSafeInteger(expected) || cash !== expected || margin !== 0) {
-        throw new Error(`Option BUY reservation mismatch: ${order.id}`)
+        throw new Error(`Option BUY premium/charge reservation mismatch: ${order.id}`)
       }
     }
     if (isOpenOptionOrderStatus(order.status) && order.side === 'short' && (margin <= 0 || cash !== 0)) {
-      throw new Error(`Option short-order margin reservation mismatch: ${order.id}`)
+      throw new Error(`Option short-order margin/charge reservation mismatch: ${order.id}`)
     }
     if (isOpenOptionOrderStatus(order.status) && order.side === 'sell') {
-      if (cash !== 0 || margin !== 0) {
-        throw new Error(`Option SELL order has an unexpected cash reservation: ${order.id}`)
+      const expected = estimateOptionOrderChargeReserve(state, order.side, order.contract, order.remainingLots, order.limitPricePaise)
+      if (cash !== expected || margin !== 0) {
+        throw new Error(`Option SELL charge reservation mismatch: ${order.id}`)
       }
       const position = state.optionsAccount?.optionPositions.find((item) =>
         item.positionId === order.positionId && item.status === 'open'
@@ -936,7 +984,7 @@ export function assertControllerOptionOrderIntegrity(state: SimulationController
   }
   for (const orderId of Object.keys(state.reservedOptionCashByOrder ?? {})) {
     const order = orders.find((item) => item.id === orderId)
-    if (!order || !isOpenOptionOrderStatus(order.status) || order.side !== 'buy') {
+    if (!order || !isOpenOptionOrderStatus(order.status) || (order.side !== 'buy' && order.side !== 'sell')) {
       throw new Error(`Orphaned option cash reservation: ${orderId}`)
     }
   }
@@ -1142,11 +1190,13 @@ function processControllerOptionOrders(
       const reservedMargin = marginReservations[order.id] ?? 0
       let account = candidate.optionsAccount!
 
-      if (order.side === 'buy') {
-        if (reservedCash <= 0) throw new Error(`Option BUY reservation missing: ${order.id}`)
+      if (reservedCash > 0) {
         account = { ...account, wallet: releaseReservedCash(account.wallet, reservedCash) }
         delete cashReservations[order.id]
-      } else if (order.side === 'short') {
+      } else if (order.side === 'buy') {
+        throw new Error(`Option BUY reservation missing: ${order.id}`)
+      }
+      if (order.side === 'short') {
         if (reservedMargin <= 0) throw new Error(`Option short-order margin reservation missing: ${order.id}`)
         account = { ...account, wallet: releaseReservedCash(account.wallet, reservedMargin) }
         delete marginReservations[order.id]
@@ -1177,29 +1227,38 @@ function processControllerOptionOrders(
       // Re-lock only the still-open quantity. Short margin is recalculated
       // against the now-updated portfolio, rather than prorating a stale risk
       // estimate across fills.
-      if (remainingLots > 0 && order.side === 'buy') {
-        const remainingCash = remainingLots * order.contract.lotSize * order.limitPricePaise
-        if (!Number.isSafeInteger(remainingCash)) throw new Error(`Option BUY remainder reservation exceeds safe integer limits: ${order.id}`)
-        const nextAccount = candidate.optionsAccount!
-        const reservedAccount = { ...nextAccount, wallet: reserveCash(nextAccount.wallet, remainingCash) }
-        candidate = {
-          ...candidate,
-          optionsAccount: reservedAccount,
-          tradingAccount: reservedAccount,
-          reservedOptionCashByOrder: { ...(candidate.reservedOptionCashByOrder ?? {}), [order.id]: remainingCash },
+      if (remainingLots > 0 && (order.side === 'buy' || order.side === 'sell')) {
+        const remainingQuantity = remainingLots * order.contract.lotSize
+        const remainingPremium = order.side === 'buy' ? remainingQuantity * order.limitPricePaise : 0
+        if (!Number.isSafeInteger(remainingQuantity) || !Number.isSafeInteger(remainingPremium)) {
+          throw new Error(`Option remainder reservation exceeds safe integer limits: ${order.id}`)
+        }
+        const chargeReserve = estimateOptionOrderChargeReserve(candidate, order.side, order.contract, remainingLots, order.limitPricePaise)
+        const remainingCash = remainingPremium + chargeReserve
+        if (!Number.isSafeInteger(remainingCash)) throw new Error(`Option remainder charge reservation exceeds safe integer limits: ${order.id}`)
+        if (remainingCash > 0) {
+          const nextAccount = candidate.optionsAccount!
+          const reservedAccount = { ...nextAccount, wallet: reserveCash(nextAccount.wallet, remainingCash) }
+          candidate = {
+            ...candidate,
+            optionsAccount: reservedAccount,
+            tradingAccount: reservedAccount,
+            reservedOptionCashByOrder: { ...(candidate.reservedOptionCashByOrder ?? {}), [order.id]: remainingCash },
+          }
         }
       } else if (remainingLots > 0 && order.side === 'short') {
         const pendingPositionId = order.positionId ?? stablePositionId
-        const remainingMargin = getControllerShortOrderMargin(
-          candidate, order.contract, remainingLots, order.id, pendingPositionId,
-        )
+        const remainingMargin = getControllerShortOrderMargin(candidate, order.contract, remainingLots, order.id, pendingPositionId)
+        const chargeReserve = estimateOptionOrderChargeReserve(candidate, order.side, order.contract, remainingLots, order.limitPricePaise)
+        const totalReserve = remainingMargin + chargeReserve
+        if (!Number.isSafeInteger(totalReserve)) throw new Error(`Option short remainder reservation exceeds safe integer limits: ${order.id}`)
         const nextAccount = candidate.optionsAccount!
-        const reservedAccount = { ...nextAccount, wallet: reserveCash(nextAccount.wallet, remainingMargin) }
+        const reservedAccount = { ...nextAccount, wallet: reserveCash(nextAccount.wallet, totalReserve) }
         candidate = {
           ...candidate,
           optionsAccount: reservedAccount,
           tradingAccount: reservedAccount,
-          reservedOptionMarginByOrder: { ...(candidate.reservedOptionMarginByOrder ?? {}), [order.id]: remainingMargin },
+          reservedOptionMarginByOrder: { ...(candidate.reservedOptionMarginByOrder ?? {}), [order.id]: totalReserve },
         }
       }
 
@@ -1278,7 +1337,15 @@ export function configureAdvancedTrading(
 ): SimulationControllerState {
   const current = state.advancedTrading ?? createAdvancedTradingState(DEFAULT_RISK_CONTROL_CONFIG, DEFAULT_TRANSACTION_CHARGE_CONFIG)
   if (patch.riskConfig) validateRiskControlConfig(patch.riskConfig)
-  if (patch.chargeConfig) validateTransactionChargeConfig(patch.chargeConfig)
+  if (patch.chargeConfig) {
+    validateTransactionChargeConfig(patch.chargeConfig)
+    const hasWorkingStockOrders = state.tradingAccount.orders.some((order) =>
+      order.status === 'pending' || order.status === 'partially-filled')
+    const hasWorkingOptionOrders = (state.optionOrders ?? []).some((order) => isOpenOptionOrderStatus(order.status))
+    if (hasWorkingStockOrders || hasWorkingOptionOrders) {
+      throw new Error('Cancel pending or partially-filled stock and option orders before changing transaction-charge assumptions')
+    }
+  }
   const nextAdvanced: AdvancedTradingState = {
     ...current,
     ...(patch.riskConfig ? { riskConfig: { ...patch.riskConfig } } : {}),
@@ -1307,6 +1374,26 @@ export function addControllerStrategy(
   return { ...state, advancedTrading: { ...current, strategies: [...current.strategies, { ...strategy, enabled: false }] } }
 }
 
+export function updateControllerStrategy(
+  state: SimulationControllerState,
+  strategy: StrategyDefinition,
+): SimulationControllerState {
+  validateStrategy(strategy)
+  const current = state.advancedTrading ?? createAdvancedTradingState(DEFAULT_RISK_CONTROL_CONFIG, DEFAULT_TRANSACTION_CHARGE_CONFIG)
+  const existing = current.strategies.find((item) => item.id === strategy.id)
+  if (!existing) throw new Error(`Strategy not found: ${strategy.id}`)
+  if (!state.game.stocks.some((stock) => stock.id === strategy.stockId)) throw new Error(`Stock not found: ${String(strategy.stockId)}`)
+  return {
+    ...state,
+    advancedTrading: {
+      ...current,
+      strategies: current.strategies.map((item) => item.id === strategy.id
+        ? { ...strategy, enabled: item.enabled, createdAt: item.createdAt, lastTriggeredAt: item.lastTriggeredAt }
+        : item),
+    },
+  }
+}
+
 export function addControllerConditionalEntry(
   state: SimulationControllerState,
   rule: ConditionalEntryRule,
@@ -1325,6 +1412,40 @@ export function addControllerScheduledExit(
   if (!state.game.stocks.some((stock) => stock.id === rule.stockId)) throw new Error(`Stock not found: ${String(rule.stockId)}`)
   if (current.scheduledExitRules.some((item) => item.id === rule.id)) throw new Error(`Scheduled exit ID already exists: ${rule.id}`)
   return { ...state, advancedTrading: { ...current, scheduledExitRules: [...current.scheduledExitRules, rule] } }
+}
+
+export function cancelControllerConditionalEntry(
+  state: SimulationControllerState,
+  ruleId: string,
+): SimulationControllerState {
+  const current = state.advancedTrading ?? createAdvancedTradingState(DEFAULT_RISK_CONTROL_CONFIG, DEFAULT_TRANSACTION_CHARGE_CONFIG)
+  const target = current.conditionalEntryRules.find((item) => item.id === ruleId)
+  if (!target) throw new Error(`Conditional entry not found: ${ruleId}`)
+  if (target.status !== 'active') throw new Error('Only active conditional entries can be cancelled')
+  return {
+    ...state,
+    advancedTrading: {
+      ...current,
+      conditionalEntryRules: current.conditionalEntryRules.map((item) => item.id === ruleId ? { ...item, status: 'cancelled' } : item),
+    },
+  }
+}
+
+export function cancelControllerScheduledExit(
+  state: SimulationControllerState,
+  ruleId: string,
+): SimulationControllerState {
+  const current = state.advancedTrading ?? createAdvancedTradingState(DEFAULT_RISK_CONTROL_CONFIG, DEFAULT_TRANSACTION_CHARGE_CONFIG)
+  const target = current.scheduledExitRules.find((item) => item.id === ruleId)
+  if (!target) throw new Error(`Scheduled exit not found: ${ruleId}`)
+  if (target.status !== 'active') throw new Error('Only active scheduled exits can be cancelled')
+  return {
+    ...state,
+    advancedTrading: {
+      ...current,
+      scheduledExitRules: current.scheduledExitRules.map((item) => item.id === ruleId ? { ...item, status: 'cancelled' } : item),
+    },
+  }
 }
 
 export function submitControllerOptionStrategyPlan(
@@ -1356,6 +1477,109 @@ export function submitControllerOptionStrategyPlan(
       optionStrategyPlans: [...current.optionStrategyPlans, submittedPlan],
     },
   }
+}
+
+export function recoverControllerOptionStrategyPlan(
+  state: SimulationControllerState,
+  planId: string,
+  action: 'cancel' | 'unwind',
+): SimulationControllerState {
+  if (!state.optionsAccount) throw new Error('Options are not enabled for this simulation controller')
+  let working = state
+  let advanced = working.advancedTrading ?? createAdvancedTradingState(DEFAULT_RISK_CONTROL_CONFIG, DEFAULT_TRANSACTION_CHARGE_CONFIG)
+  let plan = advanced.optionStrategyPlans.find((item) => item.id === planId)
+  if (!plan) throw new Error(`Options strategy not found: ${planId}`)
+  if (plan.status === 'closed' || plan.status === 'cancelled') throw new Error(`Options strategy is already ${plan.status}`)
+
+  // Cancel every still-working leg first. Each cancellation releases only the
+  // reservation for the unfilled remainder; already executed positions remain.
+  for (const leg of plan.legs) {
+    if (!leg.orderId) continue
+    const order = (working.optionOrders ?? []).find((item) => item.id === leg.orderId)
+    if (order && isOpenOptionOrderStatus(order.status)) {
+      working = cancelControllerOptionOrder(working, order.id)
+    }
+  }
+
+  advanced = working.advancedTrading ?? advanced
+  plan = advanced.optionStrategyPlans.find((item) => item.id === planId)!
+  const cancelledLegs = plan.legs.map((leg) => {
+    const order = (working.optionOrders ?? []).find((item) => item.id === leg.orderId)
+    if ((order?.status === 'cancelled' || order?.status === 'rejected')
+      && leg.status !== 'filled' && leg.status !== 'cancelled' && leg.status !== 'rejected') {
+      return { ...leg, status: order.status === 'cancelled' ? 'cancelled' as const : 'rejected' as const }
+    }
+    return leg
+  })
+  plan = {
+    ...plan,
+    legs: cancelledLegs,
+    status: cancelledLegs.some((leg) => leg.filledLots > 0) ? 'recovery-required' : 'cancelled',
+    recoveryReason: cancelledLegs.some((leg) => leg.filledLots > 0)
+      ? 'Working legs cancelled; executed exposure requires review or unwind'
+      : undefined,
+    updatedAt: working.game.tick,
+  }
+  advanced = {
+    ...advanced,
+    optionStrategyPlans: advanced.optionStrategyPlans.map((item) => item.id === planId ? plan! : item),
+  }
+  working = { ...working, advancedTrading: advanced }
+
+  if (action === 'unwind') {
+    let recoveredLotsByLeg = { ...(plan.recoveredLotsByLeg ?? {}) }
+    let recoveryErrors: string[] = []
+    for (const leg of plan.legs) {
+      if (leg.side !== 'buy' && leg.side !== 'short') continue
+      const alreadyRecovered = recoveredLotsByLeg[leg.id] ?? 0
+      const outstandingLots = Math.max(0, leg.filledLots - alreadyRecovered)
+      if (outstandingLots === 0) continue
+      const positionId = leg.positionId ?? (leg.orderId ? `option-position:${leg.orderId}` : '')
+      const position = working.optionsAccount?.optionPositions.find((item) =>
+        item.positionId === positionId && item.status === 'open')
+      if (!position) {
+        recoveredLotsByLeg[leg.id] = leg.filledLots
+        continue
+      }
+      const lotsToClose = Math.min(outstandingLots, position.lots)
+      if (lotsToClose <= 0) {
+        recoveredLotsByLeg[leg.id] = leg.filledLots
+        continue
+      }
+      try {
+        working = placeControllerOptionTrade(working, {
+          tradeId: `RECOVERY:${planId}:${leg.id}:${working.game.tick}`,
+          action: leg.side === 'buy' ? 'close-long' : 'close-short',
+          contract: leg.contract,
+          lots: lotsToClose,
+          positionId,
+        })
+        recoveredLotsByLeg[leg.id] = alreadyRecovered + lotsToClose
+      } catch (error) {
+        recoveryErrors.push(`${leg.id}: ${error instanceof Error ? error.message : 'Unable to unwind leg'}`)
+      }
+    }
+    const allRecovered = plan.legs.every((leg) => leg.side === 'sell'
+      || (recoveredLotsByLeg[leg.id] ?? 0) >= leg.filledLots)
+    const latest = working.advancedTrading ?? advanced
+    const updatedPlan: OptionStrategyPlan = {
+      ...plan,
+      recoveredLotsByLeg,
+      status: allRecovered && recoveryErrors.length === 0 ? 'closed' : 'recovery-required',
+      recoveryReason: recoveryErrors.length
+        ? recoveryErrors.join('; ')
+        : allRecovered ? undefined : 'Some filled option exposure remains open',
+      updatedAt: working.game.tick,
+    }
+    working = {
+      ...working,
+      advancedTrading: {
+        ...latest,
+        optionStrategyPlans: latest.optionStrategyPlans.map((item) => item.id === planId ? updatedPlan : item),
+      },
+    }
+  }
+  return working
 }
 
 export function addControllerOptionStrategyPlan(
@@ -1394,6 +1618,7 @@ function reconcileOptionStrategyPlans(
 ): AdvancedTradingState {
   if (!optionOrders?.length || !advancedTrading.optionStrategyPlans.length) return advancedTrading
   const plans = advancedTrading.optionStrategyPlans.map((plan) => {
+    if (plan.status === 'closed' || plan.status === 'cancelled') return plan
     let updated = plan
     for (const leg of plan.legs) {
       if (!leg.orderId) continue

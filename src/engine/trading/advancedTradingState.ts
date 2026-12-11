@@ -77,11 +77,29 @@ export function assertValidAdvancedTradingState(value: unknown): asserts value i
     ruleIds.add(rule.id)
   }
   for (const plan of complete.optionStrategyPlans) {
-    if (!plan.id.trim() || !plan.name.trim() || !Number.isSafeInteger(plan.createdAt) || !Number.isSafeInteger(plan.updatedAt) || plan.legs.length < 2) throw new Error('Options strategy plan is invalid')
+    const planStatuses = ['draft', 'working', 'partially-filled', 'filled', 'recovery-required', 'cancelled', 'closed']
+    if (!plan.id.trim() || !plan.name.trim() || !Number.isSafeInteger(plan.createdAt) || !Number.isSafeInteger(plan.updatedAt) || plan.legs.length < 2 || !planStatuses.includes(plan.status)) {
+      throw new Error('Options strategy plan is invalid')
+    }
     const legIds = new Set<string>()
     for (const leg of plan.legs) {
-      if (!leg.id.trim() || legIds.has(leg.id) || !Number.isSafeInteger(leg.lots) || leg.lots <= 0 || !Number.isSafeInteger(leg.filledLots) || leg.filledLots < 0 || leg.filledLots > leg.lots || !Number.isSafeInteger(leg.limitPricePaise) || leg.limitPricePaise <= 0) throw new Error('Options strategy leg is invalid')
+      const legStatuses = ['pending', 'partially-filled', 'filled', 'cancelled', 'rejected']
+      if (!leg.id.trim() || legIds.has(leg.id) || !Number.isSafeInteger(leg.lots) || leg.lots <= 0
+        || !Number.isSafeInteger(leg.filledLots) || leg.filledLots < 0 || leg.filledLots > leg.lots
+        || !Number.isSafeInteger(leg.limitPricePaise) || leg.limitPricePaise <= 0
+        || !legStatuses.includes(leg.status)) throw new Error('Options strategy leg is invalid')
       legIds.add(leg.id)
+    }
+    if (plan.recoveredLotsByLeg !== undefined) {
+      if (!plan.recoveredLotsByLeg || typeof plan.recoveredLotsByLeg !== 'object' || Array.isArray(plan.recoveredLotsByLeg)) {
+        throw new Error('Options strategy recovery progress is invalid')
+      }
+      for (const [legId, recoveredLots] of Object.entries(plan.recoveredLotsByLeg)) {
+        const leg = plan.legs.find((item) => item.id === legId)
+        if (!leg || !Number.isSafeInteger(recoveredLots) || recoveredLots < 0 || recoveredLots > leg.filledLots) {
+          throw new Error(`Options strategy recovered lots are invalid: ${legId}`)
+        }
+      }
     }
   }
   const chargeIds = new Set<string>()
