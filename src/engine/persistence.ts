@@ -12,6 +12,9 @@ import { assertControllerOptionOrderIntegrity } from './controller'
 import { assertValidWallet } from './trading/wallet'
 import { assertValidPortfolio } from './trading/portfolio'
 import { migrateControllerSnapshot, type SnapshotMigrationRegistry } from './snapshotMigrations'
+import { assertValidAdvancedTradingState, createAdvancedTradingState } from './trading/advancedTradingState'
+import { DEFAULT_RISK_CONTROL_CONFIG } from './trading/riskControls'
+import { DEFAULT_TRANSACTION_CHARGE_CONFIG } from './trading/charges'
 
 export const CONTROLLER_SNAPSHOT_VERSION = 1
 
@@ -52,6 +55,27 @@ export function assertValidSimulationControllerState(
   assertValidGameState(state.game)
   assertValidWallet(state.tradingAccount?.wallet)
   assertValidPortfolio(state.tradingAccount?.portfolio)
+  if (state.advancedTrading !== undefined) {
+    assertValidAdvancedTradingState(state.advancedTrading)
+    const knownAdvancedStockIds = new Set(state.game.stocks.map((stock) => String(stock.id)))
+    for (const strategy of state.advancedTrading.strategies) {
+      if (!knownAdvancedStockIds.has(String(strategy.stockId))) throw new Error(`Strategy references an unknown stock: ${strategy.id}`)
+    }
+    for (const rule of [...state.advancedTrading.conditionalEntryRules, ...state.advancedTrading.scheduledExitRules]) {
+      if (!knownAdvancedStockIds.has(String(rule.stockId))) throw new Error(`Automation rule references an unknown stock: ${rule.id}`)
+    }
+    for (const plan of state.advancedTrading.optionStrategyPlans) {
+      for (const leg of plan.legs) {
+        if (!knownAdvancedStockIds.has(String(leg.contract.underlyingStockId))) throw new Error(`Options strategy references an unknown underlying: ${plan.id}`)
+      }
+    }
+    for (const snapshot of state.advancedTrading.equitySnapshots) {
+      if (snapshot.tick >= state.game.tick || !Number.isSafeInteger(snapshot.equityPaise)) throw new Error('Advanced equity snapshot is beyond the saved simulation clock or invalid')
+    }
+    for (const charge of state.advancedTrading.chargeLedger) {
+      if (charge.tick > state.game.tick) throw new Error('Transaction charge record is beyond the saved simulation clock')
+    }
+  }
 
   if (!isRecord(state.history)) throw new TypeError('Market history must be an object')
   const knownStockKeys = new Set(state.game.stocks.map((stock) => String(stock.id)))
@@ -91,6 +115,14 @@ export function assertValidSimulationControllerState(
   assertPositiveIntegerRecord(account.reservedSharesByOrder, 'Stock share reservations')
   assertPositiveIntegerRecord(account.reservedSharesByAutomationRule, 'Automation share reservations')
   assertPositiveIntegerRecord(account.reservedSharesByOcoGroup, 'OCO share reservations')
+  if (account.reservedChargesByOrder !== undefined) assertPositiveIntegerRecord(account.reservedChargesByOrder, 'Stock transaction charge reservations')
+  if (account.chargeLedger !== undefined && !Array.isArray(account.chargeLedger)) throw new TypeError('Transaction charge ledger must be an array')
+  for (const [orderId, amount] of Object.entries(account.reservedChargesByOrder ?? {})) {
+    const order = account.orders.find((item) => item.id === orderId)
+    if (!order || order.side !== 'buy' || (order.status !== 'pending' && order.status !== 'partially-filled') || !Number.isSafeInteger(amount) || amount <= 0) {
+      throw new Error(`Orphaned stock charge reservation: ${orderId}`)
+    }
+  }
 
   const stockOrderIds = new Set<string>()
   const stockOrdersById = new Map<string, Record<string, unknown>>()
@@ -319,6 +351,23 @@ export function restoreSimulationControllerState(
   const migrated = migrateControllerSnapshot(parsed, CONTROLLER_SNAPSHOT_VERSION, migrations)
   if (!isRecord(migrated)) throw new TypeError('Controller snapshot must be an object')
   const restored = migrated.state as SimulationControllerState
+  // Backward-compatible extension for Step 10.10 state. Legacy snapshots gain
+  // empty strategy/charge/equity records without changing prior trades.
+  restored.advancedTrading ??= createAdvancedTradingState(DEFAULT_RISK_CONTROL_CONFIG, DEFAULT_TRANSACTION_CHARGE_CONFIG)
+  restored.tradingAccount = {
+    ...restored.tradingAccount,
+    chargeConfig: restored.tradingAccount.chargeConfig ?? restored.advancedTrading.chargeConfig,
+    chargeLedger: restored.tradingAccount.chargeLedger ?? [],
+    reservedChargesByOrder: restored.tradingAccount.reservedChargesByOrder ?? {},
+  }
+  if (restored.optionsAccount) {
+    restored.optionsAccount = {
+      ...restored.optionsAccount,
+      chargeConfig: restored.tradingAccount.chargeConfig,
+      chargeLedger: restored.tradingAccount.chargeLedger,
+      reservedChargesByOrder: restored.tradingAccount.reservedChargesByOrder,
+    }
+  }
   // Backward-compatible extension: older valid saves did not contain the economic subsystem.
   // Initialise it from the saved seed, stock universe and simulation clock without changing trading state.
   if (!restored.game.economic) {

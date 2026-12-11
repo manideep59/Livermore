@@ -14,6 +14,13 @@ import {
   type ControllerOptionOrderSide,
   type SimulationControllerState,
   type SimulationSpeed,
+  configureAdvancedTrading,
+  addControllerStrategy,
+  setControllerStrategyEnabled,
+  addControllerConditionalEntry,
+  addControllerScheduledExit,
+  addControllerOptionStrategyPlan,
+  submitControllerOptionStrategyPlan,
 } from '../../engine/controller'
 import { createInitialGameState } from '../../engine/state'
 import { updateEconomicSettings } from '../../engine/economy/engine'
@@ -22,6 +29,11 @@ import { createStopLossRule, createTakeProfitRule } from '../../engine/trading/a
 import type { ExecutionRequest } from '../../engine/trading/execution'
 import type { OptionContract } from '../../engine/options/contracts'
 import type { OptionTradeAction } from '../../engine/trading/optionsTrading'
+import type { StrategyDefinition } from '../../engine/trading/strategy'
+import type { ConditionalEntryRule, ScheduledExitRule } from '../../engine/trading/advancedAutomation'
+import type { OptionStrategyPlan } from '../../engine/trading/optionsStrategyAutomation'
+import type { RiskControlConfig } from '../../engine/trading/riskControls'
+import type { TransactionChargeConfig } from '../../engine/trading/charges'
 
 interface SimulationState {
   controller: SimulationControllerState | null
@@ -40,6 +52,14 @@ interface SimulationState {
   cancelOptionOrder: (orderId: string) => void
   modifyOptionOrder: (orderId: string, changes: { lots?: number; limitPricePaise?: number }) => void
   executeOptionMarketTrade: (input: Omit<ControllerOptionTradeRequest, 'tradeId'> & { action: OptionTradeAction }) => string
+  addStrategy: (strategy: StrategyDefinition) => void
+  setStrategyEnabled: (strategyId: string, enabled: boolean) => void
+  addConditionalEntry: (rule: ConditionalEntryRule) => void
+  addScheduledExit: (rule: ScheduledExitRule) => void
+  addOptionStrategyPlan: (plan: OptionStrategyPlan) => void
+  submitOptionStrategyPlan: (plan: OptionStrategyPlan) => void
+  configureRiskControls: (config: RiskControlConfig) => void
+  configureTransactionCharges: (config: TransactionChargeConfig) => void
 }
 
 export const useSimulationStore = create<SimulationState>((set, get) => ({
@@ -112,6 +132,46 @@ export const useSimulationStore = create<SimulationState>((set, get) => ({
     const current = get().controller
     if (!current) throw new Error('Simulation is not initialised')
     set({ controller: modifyControllerOptionOrder(current, orderId, changes) })
+  },
+  addStrategy: (strategy) => {
+    const current = get().controller
+    if (!current) throw new Error('Simulation is not initialised')
+    set({ controller: addControllerStrategy(current, strategy) })
+  },
+  setStrategyEnabled: (strategyId, enabled) => {
+    const current = get().controller
+    if (!current) throw new Error('Simulation is not initialised')
+    set({ controller: setControllerStrategyEnabled(current, strategyId, enabled) })
+  },
+  addConditionalEntry: (rule) => {
+    const current = get().controller
+    if (!current) throw new Error('Simulation is not initialised')
+    set({ controller: addControllerConditionalEntry(current, rule) })
+  },
+  addScheduledExit: (rule) => {
+    const current = get().controller
+    if (!current) throw new Error('Simulation is not initialised')
+    set({ controller: addControllerScheduledExit(current, rule) })
+  },
+  addOptionStrategyPlan: (plan) => {
+    const current = get().controller
+    if (!current) throw new Error('Simulation is not initialised')
+    set({ controller: addControllerOptionStrategyPlan(current, plan) })
+  },
+  submitOptionStrategyPlan: (plan) => {
+    const current = get().controller
+    if (!current) throw new Error('Simulation is not initialised')
+    set({ controller: submitControllerOptionStrategyPlan(current, plan) })
+  },
+  configureRiskControls: (config) => {
+    const current = get().controller
+    if (!current) throw new Error('Simulation is not initialised')
+    set({ controller: configureAdvancedTrading(current, { riskConfig: config }) })
+  },
+  configureTransactionCharges: (config) => {
+    const current = get().controller
+    if (!current) throw new Error('Simulation is not initialised')
+    set({ controller: configureAdvancedTrading(current, { chargeConfig: config }) })
   },
   executeOptionMarketTrade: (input) => {
     const current = get().controller

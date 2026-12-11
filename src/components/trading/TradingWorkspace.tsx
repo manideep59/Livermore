@@ -5,6 +5,7 @@ import { useSimulationStore } from '../../features/simulation/simulationStore'
 import { InteractiveCandlestickChart } from '../dashboard/InteractiveCandlestickChart'
 import { executeAgainstDepth, generateMarketDepth } from '../../engine/market/depth'
 import { MarketDepthPanel } from '../market/MarketDepthPanel'
+import { AdvancedTradingPanel } from './AdvancedTradingPanel'
 
 function rupees(value: number): string {
   return `₹${value.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
@@ -182,5 +183,6 @@ export function TradingWorkspace() {
         {error && <p className="terminal-error" role="alert">{error}</p>}
       </aside>
     </div>
+    <AdvancedTradingPanel stockId={Number(stock.id)} />
   </main>
 }

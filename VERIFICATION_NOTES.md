@@ -1,19 +1,27 @@
-Livermore Step 10.9 implementation verification
+Livermore Step 10.10.1 — Automation Engine Audit & Hardening
 
-Source: Livermore(20261210-180914).zip
+Baseline inspected: Livermore(20261210-190312).zip
 
-Passed in the available execution environment:
-- TypeScript no-emit check for the complete pure engine/controller/persistence/economy module graph, with noUnusedLocals and noUnusedParameters.
-- TypeScript compile check for the new economy tests and updated state/persistence tests using a temporary Vitest type declaration.
-- Runtime smoke checks for deterministic 60-company initialization and primary-30 market-cap ranking.
-- Verified 150 supplier/customer relationships and 99 competitor relationships in the default generated universe.
-- Verified macro/company state processing, immediate announcement and delayed operational-impact lifecycle, isolated scenario execution, balance-sheet identity, controller snapshot round-trip, legacy snapshot extension, and Classic-mode price determinism.
+Changes in this increment:
+- Validate automation rules when they enter the rule book and before processing restored rule books.
+- Reject malformed rule fields, invalid status values and inconsistent trigger metadata.
+- Validate trailing-stop high-water and stop-price invariants.
+- Reject duplicate rule IDs in restored automation books.
+- Validate OCO group shape, stock/quantity consistency and allowed lifecycle states.
+- Validate market snapshot prices/ticks and reject duplicate snapshots for the same stock instead of silently selecting the last quote.
+- Add focused tests for malformed restored rules, duplicate IDs, duplicate/invalid snapshots and orphan OCO groups.
+- Update README to mark Step 10.9 complete and document the full Step 10.10 breakdown.
 
-Not run:
-- Full npm test suite, full application TypeScript check, Oxlint, and Vite production build.
-- npm ci did not complete in the available environment (dependency installation timed out); the required node_modules packages were unavailable afterward. Run these checks locally after npm install.
+Verification performed in the available Linux environment:
+- `tsc -p tsconfig.app.json --noEmit` using the environment's TypeScript 5.8.3: PASSED.
+- Standalone runtime smoke checks for OCO triggering, malformed rule rejection, duplicate rule rejection, duplicate snapshot rejection and orphan OCO rejection: PASSED.
+- Focused Vitest test could not start because the uploaded node_modules contains Windows-only Rolldown native dependencies and lacks a Linux binding. This is an environment/dependency issue; it is not a test assertion failure.
 
-Important model scope:
-- All companies and macro data are synthetic and fictional.
-- Economic impacts are simplified, deterministic, bounded model inputs, not live market data or forecasts.
-- Supply-chain propagation is bounded to three downstream steps.
+Required local verification on the Windows development machine:
+- `npm test -- tests/automation.test.ts`
+- `npm test -- tests/automation-execution.test.ts tests/automation-oco-execution.test.ts`
+- `npm test`
+- `npm run lint`
+- `npm run build`
+
+Do not mark all of Step 10.10 complete yet. This package completes the first implementation increment only.

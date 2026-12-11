@@ -1,6 +1,7 @@
 import type { GameState } from './state'
+import type { StockId } from './market/candles'
 import { advanceMinutes as advanceGameMinutes } from './step'
-import { marketPhase, type Tick } from './clock'
+import { marketPhase, tickToParts, type Tick } from './clock'
 import { hashSeed, hashToUnit } from './rng'
 import { generateMarketDepth } from './market/depth'
 import { circuitLimits } from './market/circuits'
@@ -41,10 +42,31 @@ import {
 import { calculateOptionsRisk, type OptionsRiskConfig, type RiskPosition, type UnderlyingRiskMarket } from './trading/optionsRisk'
 import { revalueOptionsMargin, type OptionPositionMark } from './trading/optionsMargin'
 import { priceOptionContract } from './options/market'
+import { consumeOptionDepth, executeOptionDepth, generateOptionDepth, type OptionDepthSnapshot } from './options/depth'
 import type { OptionContract } from './options/contracts'
 import { executeOptionTrade, type OptionTradeAction } from './trading/optionsTrading'
 import { releaseReservedCash, reserveCash } from './trading/wallet'
 import type { OptionSettlementStyle } from './options/settlement'
+import {
+  createAdvancedTradingState,
+  type AdvancedTradingState,
+} from './trading/advancedTradingState'
+import { DEFAULT_RISK_CONTROL_CONFIG, validateRiskControlConfig, type RiskControlConfig } from './trading/riskControls'
+import { DEFAULT_TRANSACTION_CHARGE_CONFIG, validateTransactionChargeConfig, type TransactionChargeConfig } from './trading/charges'
+import { validateStrategy, type StrategyDefinition } from './trading/strategy'
+import { appendEquitySnapshot, createEquitySnapshot } from './trading/equitySnapshots'
+import { evaluateRiskControls } from './trading/riskControls'
+import { applyTransactionCharges, calculateTransactionCharges } from './trading/charges'
+import { calculateStrategyIndicators, evaluateStrategy, type StrategyMarketContext } from './trading/strategy'
+import { evaluateAdvancedAutomation } from './trading/advancedAutomation'
+import { appendStrategyMonitorEvent } from './trading/strategyMonitoring'
+import type { ConditionalEntryRule, ScheduledExitRule } from './trading/advancedAutomation'
+import {
+  attachOptionStrategyOrder,
+  markOptionStrategyLegTerminal,
+  recordOptionStrategyLegFill,
+  type OptionStrategyPlan,
+} from './trading/optionsStrategyAutomation'
 
 export type SimulationSpeed = 1 | 5 | 20 | 100
 
@@ -133,6 +155,8 @@ export interface SimulationControllerState {
   reservedOptionCashByOrder?: Record<string, number>
   /** Pending short-order margin reservations, keyed by option order ID. */
   reservedOptionMarginByOrder?: Record<string, number>
+  /** Step 10.10 strategy, risk, charge and equity records. */
+  advancedTrading?: AdvancedTradingState
   isPlaying: boolean
   speed: SimulationSpeed
 }
@@ -179,6 +203,38 @@ function syncTradingAccount(
   }
 }
 
+function getControllerRiskContext(
+  state: SimulationControllerState,
+  proposedTradeNotionalPaise: number,
+) {
+  const stockMarketValuePaise = Object.values(state.tradingAccount.portfolio.holdings).reduce((sum, holding) => {
+    const quote = state.game.quotes.find((item) => item.stockId === holding.stockId)
+    if (!quote) return sum
+    return sum + holding.quantity * rupeesToPaise(quote.price)
+  }, 0)
+  const optionExposurePaise = (state.optionsAccount?.optionPositions ?? [])
+    .filter((position) => position.status === 'open')
+    .reduce((sum, position) => sum + (position.marginReservedPaise ?? 0), 0)
+  const equityPaise = Math.max(1, state.tradingAccount.wallet.cashBalancePaise + stockMarketValuePaise)
+  const dayIndex = tickToParts(state.game.tick).dayIndex
+  const daySnapshots = (state.advancedTrading?.equitySnapshots ?? []).filter((snapshot) => tickToParts(snapshot.tick).dayIndex === dayIndex)
+  const dailyPnlPaise = daySnapshots.length
+    ? daySnapshots[daySnapshots.length - 1].equityPaise - daySnapshots[0].equityPaise
+    : 0
+  const openPositions = Object.values(state.tradingAccount.portfolio.holdings).filter((holding) => holding.quantity > 0).length
+    + (state.optionsAccount?.optionPositions ?? []).filter((position) => position.status === 'open').length
+  const openOrders = state.tradingAccount.orders.filter((order) => order.status === 'pending' || order.status === 'partially-filled').length
+    + (state.optionOrders ?? []).filter((order) => order.status === 'pending' || order.status === 'partially-filled').length
+  return {
+    equityPaise,
+    dailyPnlPaise,
+    currentExposurePaise: stockMarketValuePaise + optionExposurePaise,
+    proposedTradeNotionalPaise,
+    openPositions,
+    openOrders,
+  }
+}
+
 export function createSimulationController(
   game: GameState,
   history: MarketHistory = createMarketHistory(),
@@ -187,7 +243,16 @@ export function createSimulationController(
     createPortfolio(),
   ),
 ): SimulationControllerState {
-  return { game, history, tradingAccount, isPlaying: false, speed: 1 }
+  const advancedTrading = createAdvancedTradingState(DEFAULT_RISK_CONTROL_CONFIG, DEFAULT_TRANSACTION_CHARGE_CONFIG)
+  const accountWithCharges = { ...tradingAccount, chargeConfig: advancedTrading.chargeConfig, chargeLedger: tradingAccount.chargeLedger ?? [], reservedChargesByOrder: tradingAccount.reservedChargesByOrder ?? {} }
+  return {
+    game,
+    history,
+    tradingAccount: accountWithCharges,
+    advancedTrading,
+    isPlaying: false,
+    speed: 1,
+  }
 }
 
 /**
@@ -246,6 +311,14 @@ export function placeControllerOrder(
 
   const currentPricePaise = rupeesToPaise(quote.price)
   const upperCircuit = circuitLimits(quote.prevClose, stock.circuitBand, stock.tickSize).upper
+  if (request.side === 'buy') {
+    const advanced = state.advancedTrading ?? createAdvancedTradingState(DEFAULT_RISK_CONTROL_CONFIG, DEFAULT_TRANSACTION_CHARGE_CONFIG)
+    const sizingPrice = request.type === 'limit' ? request.limitPricePaise! : rupeesToPaise(upperCircuit)
+    const proposedNotional = sizingPrice * request.quantity
+    if (!Number.isSafeInteger(proposedNotional)) throw new RangeError('Proposed trade value exceeds safe integer limits')
+    const decision = evaluateRiskControls(advanced.riskConfig, getControllerRiskContext(state, proposedNotional))
+    if (!decision.allowed) throw new Error(`Risk controls blocked this BUY: ${decision.reasons.join('; ')}`)
+  }
   const tradingAccount = placeTradingOrder(
     state.tradingAccount,
     request,
@@ -356,6 +429,16 @@ export function placeControllerOptionTrade(
   const executionPremiumPaise = request.executionPremiumPaise ?? sideAwareQuotePaise
   if (!Number.isSafeInteger(executionPremiumPaise) || executionPremiumPaise <= 0) {
     throw new RangeError('Execution premium must be a positive safe integer')
+  }
+  if (request.action === 'open-long' || request.action === 'open-short') {
+    const quantity = request.lots * request.contract.lotSize
+    const riskNotional = request.action === 'open-short'
+      ? quantity * rupeesToPaise(state.game.quotes.find((item) => item.stockId === request.contract.underlyingStockId)!.price)
+      : quantity * executionPremiumPaise
+    if (!Number.isSafeInteger(riskNotional)) throw new RangeError('Option risk notional exceeds safe integer limits')
+    const advanced = state.advancedTrading ?? createAdvancedTradingState(DEFAULT_RISK_CONTROL_CONFIG, DEFAULT_TRANSACTION_CHARGE_CONFIG)
+    const decision = evaluateRiskControls(advanced.riskConfig, getControllerRiskContext(state, riskNotional))
+    if (!decision.allowed) throw new Error(`Risk controls blocked this option entry: ${decision.reasons.join('; ')}`)
   }
   const executionQuote = {
     contractId: request.contract.id,
@@ -478,8 +561,39 @@ export function placeControllerOptionTrade(
     finalAccount = { ...finalAccount, ...margin.account }
   }
 
+  let advancedTrading = state.advancedTrading ?? createAdvancedTradingState(DEFAULT_RISK_CONTROL_CONFIG, DEFAULT_TRANSACTION_CHARGE_CONFIG)
+  const optionNotionalPaise = request.lots * request.contract.lotSize * executionPremiumPaise
+  if (!Number.isSafeInteger(optionNotionalPaise)) throw new RangeError('Option trade notional exceeds safe integer limits')
+  const chargeSide = request.action === 'open-long' || request.action === 'close-short' ? 'buy' : 'sell'
+  const charge = calculateTransactionCharges({
+    instrument: 'option',
+    side: chargeSide,
+    notionalPaise: optionNotionalPaise,
+    config: advancedTrading.chargeConfig,
+  })
+  if (charge.totalPaise > 0) {
+    const wallet = applyTransactionCharges(finalAccount.wallet, charge)
+    finalAccount = { ...finalAccount, wallet }
+    const chargeRecord = {
+      id: `${request.tradeId}:charge`,
+      orderId: request.orderId ?? request.tradeId,
+      ...(request.fillId ? { fillId: request.fillId } : {}),
+      tick: state.game.tick,
+      breakdown: charge,
+    }
+    finalAccount = {
+      ...finalAccount,
+      chargeLedger: [...(finalAccount.chargeLedger ?? []), chargeRecord],
+    }
+    advancedTrading = {
+      ...advancedTrading,
+      chargeLedger: [...advancedTrading.chargeLedger, chargeRecord],
+    }
+  }
+
   return {
     ...state,
+    advancedTrading,
     optionsAccount: finalAccount,
     tradingAccount: finalAccount,
   }
@@ -587,6 +701,17 @@ export function placeControllerOptionOrder(
   if (current.status !== 'active') throw new Error('Expired option contracts cannot be ordered')
   const quantity = request.lots * request.contract.lotSize
   if (!Number.isSafeInteger(quantity)) throw new Error('Option order quantity exceeds safe integer limits')
+  if (request.side === 'buy' || request.side === 'short') {
+    const underlyingQuote = state.game.quotes.find((item) => item.stockId === request.contract.underlyingStockId)
+    if (!underlyingQuote) throw new Error('Underlying quote is unavailable')
+    const riskNotional = request.side === 'short'
+      ? quantity * rupeesToPaise(underlyingQuote.price)
+      : quantity * request.limitPricePaise
+    if (!Number.isSafeInteger(riskNotional)) throw new RangeError('Option order risk notional exceeds safe integer limits')
+    const advanced = state.advancedTrading ?? createAdvancedTradingState(DEFAULT_RISK_CONTROL_CONFIG, DEFAULT_TRANSACTION_CHARGE_CONFIG)
+    const decision = evaluateRiskControls(advanced.riskConfig, getControllerRiskContext(state, riskNotional))
+    if (!decision.allowed) throw new Error(`Risk controls blocked this option order: ${decision.reasons.join('; ')}`)
+  }
 
   let optionsAccount = state.optionsAccount
   const reservations = { ...(state.reservedOptionCashByOrder ?? {}) }
@@ -866,34 +991,6 @@ export function cancelControllerOptionOrder(
 }
 
 /**
- * Estimate option-side executable quantity from the deterministic visible
- * depth of its underlying. A conservative share of the average displayed
- * bid/ask quantity is allocated to the option market, shared by contracts on
- * that underlying for the minute. This is a simulation assumption, not an
- * exchange feed.
- */
-function getControllerOptionLiquidityUnits(
-  state: SimulationControllerState,
-  contract: OptionContract,
-  processedTick: Tick,
-): number {
-  const stock = state.game.stocks.find((item) => item.id === contract.underlyingStockId)
-  const quote = state.game.quotes.find((item) => item.stockId === contract.underlyingStockId)
-  if (!stock || !quote) {
-    throw new Error(`Underlying stock not found: ${String(contract.underlyingStockId)}`)
-  }
-  const depth = generateMarketDepth(
-    state.game.seed,
-    stock,
-    rupeesToPaise(quote.price),
-    processedTick,
-  )
-  // Options liquidity is a conservative allocation of visible underlying depth.
-  // This preserves a shared, deterministic capacity across contracts on one underlying.
-  return Math.floor(((depth.bidQuantity + depth.askQuantity) / 2) * 0.125)
-}
-
-/**
  * Calculate a deterministic, adverse execution premium for one option fill.
  * The option premium tick is ₹0.05 (5 paise). BUY pays up; SELL/SHORT receive
  * less. A limit order is never executed beyond its limit price.
@@ -948,21 +1045,15 @@ export function getControllerOptionExecutionPrice(input: {
   }
 }
 
-function quoteUnderlyingPricePaise(state: SimulationControllerState, contract: OptionContract): number {
-  const quote = state.game.quotes.find((item) => item.stockId === contract.underlyingStockId)
-  if (!quote) throw new Error(`Underlying stock not found: ${String(contract.underlyingStockId)}`)
-  return rupeesToPaise(quote.price)
-}
-
 function processControllerOptionOrders(
   state: SimulationControllerState,
   processedTick: Tick,
 ): SimulationControllerState {
   if (!state.optionsAccount || !(state.optionOrders ?? []).some((order) => isOpenOptionOrderStatus(order.status))) return state
   let working = state
-  // All option contracts on the same underlying share one deterministic
-  // liquidity budget for this simulated minute.
-  const remainingLiquidityByUnderlying = new Map<number, number>()
+  // Each option contract owns a separate premium-level book for this tick.
+  // Orders for the same contract consume that shared book in price-time order.
+  const remainingDepthByContract = new Map<string, OptionDepthSnapshot>()
 
   const matchingQueue = [...(state.optionOrders ?? [])].sort((a, b) =>
     a.createdAt - b.createdAt || a.id.localeCompare(b.id),
@@ -991,27 +1082,32 @@ function processControllerOptionOrders(
       }
       continue
     }
-    const referencePremiumPaise = order.side === 'buy' ? quote.askPricePaise : quote.bidPricePaise
-    if (referencePremiumPaise === null) continue
-    const executable = order.side === 'buy'
-      ? referencePremiumPaise <= order.limitPricePaise
-      : referencePremiumPaise >= order.limitPricePaise
-    if (!executable) continue
-
-    let liquidityUnits = remainingLiquidityByUnderlying.get(order.contract.underlyingStockId)
-    if (liquidityUnits === undefined) {
-      liquidityUnits = getControllerOptionLiquidityUnits(working, order.contract, processedTick)
-      remainingLiquidityByUnderlying.set(order.contract.underlyingStockId, liquidityUnits)
+    if (quote.premiumPaise <= 0) continue
+    const underlyingStock = working.game.stocks.find((item) => item.id === order.contract.underlyingStockId)
+    if (!underlyingStock) throw new Error(`Underlying stock not found: ${order.contract.underlyingStockId}`)
+    let depth = remainingDepthByContract.get(order.contract.id)
+    if (!depth) {
+      depth = generateOptionDepth({
+        seed: working.game.seed,
+        contract: order.contract,
+        tick: processedTick,
+        midPremiumPaise: quote.premiumPaise,
+        bestBidPremiumPaise: quote.bidPricePaise ?? undefined,
+        bestAskPremiumPaise: quote.askPricePaise ?? undefined,
+        annualizedVolatility: underlyingStock.annualVol,
+      })
+      remainingDepthByContract.set(order.contract.id, depth)
     }
-    // Near-ATM contracts receive a larger share of the underlying-derived
-    // liquidity pool. Deep ITM/OTM and very short-dated contracts are thinner.
-    const moneynessDistance = Math.abs(Math.log(quoteUnderlyingPricePaise(working, order.contract) / order.contract.strikePricePaise))
-    const moneynessFactor = Math.max(0.25, 1 - Math.min(0.75, moneynessDistance * 2))
-    const expiryFactor = quote.timeToExpiryYears <= 1 / (365 * 24) ? 0.75 : 1
-    const contractCapacity = Math.floor(liquidityUnits * moneynessFactor * expiryFactor)
-    const availableLots = Math.floor(Math.min(liquidityUnits, contractCapacity) / order.contract.lotSize)
-    if (availableLots <= 0) continue
-    const fillLots = Math.min(order.remainingLots, availableLots)
+    const depthExecution = executeOptionDepth({
+      depth,
+      side: order.side === 'buy' ? 'buy' : 'sell',
+      lots: order.remainingLots,
+      limitPremiumPaise: order.limitPricePaise,
+    })
+    const fillLots = depthExecution.filledLots
+    const availableLots = order.side === 'buy' ? depth.askLots : depth.bidLots
+    if (fillLots <= 0 || availableLots <= 0 || depthExecution.averagePremiumPaise === null) continue
+    const referencePremiumPaise = depthExecution.averagePremiumPaise
     const remainingLots = order.remainingLots - fillLots
     const nextFilledLots = order.filledLots + fillLots
     const fillQuantity = fillLots * order.contract.lotSize
@@ -1135,10 +1231,10 @@ function processControllerOptionOrders(
             } : item),
       }
       working = candidate
-      remainingLiquidityByUnderlying.set(
-        order.contract.underlyingStockId,
-        liquidityUnits - fillQuantity,
-      )
+      remainingDepthByContract.set(
+        order.contract.id,
+      consumeOptionDepth(depth, order.side === 'buy' ? 'buy' : 'sell', depthExecution),
+    )
     } catch (error) {
       const currentAccount = working.optionsAccount!
       const currentReserved = (working.reservedOptionCashByOrder ?? {})[order.id] ?? 0
@@ -1170,6 +1266,330 @@ function processControllerOptionOrders(
       a.createdAt - b.createdAt || a.id.localeCompare(b.id),
     ),
   }
+}
+
+/**
+ * Replace risk and transaction-cost assumptions without mutating the current
+ * controller snapshot. Existing historical charge records are retained.
+ */
+export function configureAdvancedTrading(
+  state: SimulationControllerState,
+  patch: { riskConfig?: RiskControlConfig; chargeConfig?: TransactionChargeConfig },
+): SimulationControllerState {
+  const current = state.advancedTrading ?? createAdvancedTradingState(DEFAULT_RISK_CONTROL_CONFIG, DEFAULT_TRANSACTION_CHARGE_CONFIG)
+  if (patch.riskConfig) validateRiskControlConfig(patch.riskConfig)
+  if (patch.chargeConfig) validateTransactionChargeConfig(patch.chargeConfig)
+  const nextAdvanced: AdvancedTradingState = {
+    ...current,
+    ...(patch.riskConfig ? { riskConfig: { ...patch.riskConfig } } : {}),
+    ...(patch.chargeConfig ? { chargeConfig: { enabled: patch.chargeConfig.enabled, equity: { ...patch.chargeConfig.equity }, option: { ...patch.chargeConfig.option } } } : {}),
+  }
+  const nextTradingAccount = patch.chargeConfig
+    ? { ...state.tradingAccount, chargeConfig: nextAdvanced.chargeConfig }
+    : state.tradingAccount
+  return {
+    ...state,
+    tradingAccount: nextTradingAccount,
+    ...(state.optionsAccount ? { optionsAccount: { ...state.optionsAccount, ...nextTradingAccount } } : {}),
+    advancedTrading: nextAdvanced,
+  }
+}
+
+/** Add a disabled-by-default strategy definition to the saved controller. */
+export function addControllerStrategy(
+  state: SimulationControllerState,
+  strategy: StrategyDefinition,
+): SimulationControllerState {
+  validateStrategy(strategy)
+  const current = state.advancedTrading ?? createAdvancedTradingState(DEFAULT_RISK_CONTROL_CONFIG, DEFAULT_TRANSACTION_CHARGE_CONFIG)
+  if (current.strategies.some((item) => item.id === strategy.id)) throw new Error(`Strategy ID already exists: ${strategy.id}`)
+  if (!state.game.stocks.some((stock) => stock.id === strategy.stockId)) throw new Error(`Stock not found: ${String(strategy.stockId)}`)
+  return { ...state, advancedTrading: { ...current, strategies: [...current.strategies, { ...strategy, enabled: false }] } }
+}
+
+export function addControllerConditionalEntry(
+  state: SimulationControllerState,
+  rule: ConditionalEntryRule,
+): SimulationControllerState {
+  const current = state.advancedTrading ?? createAdvancedTradingState(DEFAULT_RISK_CONTROL_CONFIG, DEFAULT_TRANSACTION_CHARGE_CONFIG)
+  if (!state.game.stocks.some((stock) => stock.id === rule.stockId)) throw new Error(`Stock not found: ${String(rule.stockId)}`)
+  if (current.conditionalEntryRules.some((item) => item.id === rule.id)) throw new Error(`Conditional entry ID already exists: ${rule.id}`)
+  return { ...state, advancedTrading: { ...current, conditionalEntryRules: [...current.conditionalEntryRules, rule] } }
+}
+
+export function addControllerScheduledExit(
+  state: SimulationControllerState,
+  rule: ScheduledExitRule,
+): SimulationControllerState {
+  const current = state.advancedTrading ?? createAdvancedTradingState(DEFAULT_RISK_CONTROL_CONFIG, DEFAULT_TRANSACTION_CHARGE_CONFIG)
+  if (!state.game.stocks.some((stock) => stock.id === rule.stockId)) throw new Error(`Stock not found: ${String(rule.stockId)}`)
+  if (current.scheduledExitRules.some((item) => item.id === rule.id)) throw new Error(`Scheduled exit ID already exists: ${rule.id}`)
+  return { ...state, advancedTrading: { ...current, scheduledExitRules: [...current.scheduledExitRules, rule] } }
+}
+
+export function submitControllerOptionStrategyPlan(
+  state: SimulationControllerState,
+  plan: OptionStrategyPlan,
+): SimulationControllerState {
+  if (!state.optionsAccount) throw new Error('Options must be enabled before submitting a strategy')
+  if (plan.status !== 'draft') throw new Error('Only draft option strategies can be submitted')
+  let working = state
+  let submittedPlan = plan
+  for (const leg of plan.legs) {
+    const orderId = `${plan.id}:${leg.id}`
+    working = placeControllerOptionOrder(working, {
+      orderId,
+      side: leg.side,
+      contract: leg.contract,
+      lots: leg.lots,
+      limitPricePaise: leg.limitPricePaise,
+      ...(leg.positionId ? { positionId: leg.positionId } : {}),
+    })
+    submittedPlan = attachOptionStrategyOrder(submittedPlan, leg.id, orderId, state.game.tick)
+  }
+  const current = working.advancedTrading ?? createAdvancedTradingState(DEFAULT_RISK_CONTROL_CONFIG, DEFAULT_TRANSACTION_CHARGE_CONFIG)
+  if (current.optionStrategyPlans.some((item) => item.id === plan.id)) throw new Error(`Options strategy ID already exists: ${plan.id}`)
+  return {
+    ...working,
+    advancedTrading: {
+      ...current,
+      optionStrategyPlans: [...current.optionStrategyPlans, submittedPlan],
+    },
+  }
+}
+
+export function addControllerOptionStrategyPlan(
+  state: SimulationControllerState,
+  plan: OptionStrategyPlan,
+): SimulationControllerState {
+  if (!state.optionsAccount) throw new Error('Options must be enabled before adding an options strategy')
+  const current = state.advancedTrading ?? createAdvancedTradingState(DEFAULT_RISK_CONTROL_CONFIG, DEFAULT_TRANSACTION_CHARGE_CONFIG)
+  if (current.optionStrategyPlans.some((item) => item.id === plan.id)) throw new Error(`Options strategy ID already exists: ${plan.id}`)
+  for (const leg of plan.legs) {
+    if (!state.game.stocks.some((stock) => stock.id === leg.contract.underlyingStockId)) throw new Error(`Underlying stock not found: ${leg.contract.underlyingStockId}`)
+  }
+  return { ...state, advancedTrading: { ...current, optionStrategyPlans: [...current.optionStrategyPlans, plan] } }
+}
+
+export function setControllerStrategyEnabled(
+  state: SimulationControllerState,
+  strategyId: string,
+  enabled: boolean,
+): SimulationControllerState {
+  const current = state.advancedTrading ?? createAdvancedTradingState(DEFAULT_RISK_CONTROL_CONFIG, DEFAULT_TRANSACTION_CHARGE_CONFIG)
+  if (!current.strategies.some((strategy) => strategy.id === strategyId)) throw new Error(`Strategy not found: ${strategyId}`)
+  return {
+    ...state,
+    advancedTrading: {
+      ...current,
+      strategies: current.strategies.map((strategy) => strategy.id === strategyId ? { ...strategy, enabled } : strategy),
+    },
+  }
+}
+
+function reconcileOptionStrategyPlans(
+  advancedTrading: AdvancedTradingState,
+  optionOrders: ControllerOptionOrder[] | undefined,
+  tick: Tick,
+): AdvancedTradingState {
+  if (!optionOrders?.length || !advancedTrading.optionStrategyPlans.length) return advancedTrading
+  const plans = advancedTrading.optionStrategyPlans.map((plan) => {
+    let updated = plan
+    for (const leg of plan.legs) {
+      if (!leg.orderId) continue
+      const order = optionOrders.find((item) => item.id === leg.orderId)
+      if (!order) continue
+      let unaccountedLots = order.filledLots - (updated.legs.find((item) => item.id === leg.id)?.filledLots ?? 0)
+      for (const fill of order.fills) {
+        if (unaccountedLots <= 0) break
+        const alreadyRecorded = updated.legs.find((item) => item.id === leg.id)?.filledLots ?? 0
+        const priorLots = order.fills.slice(0, order.fills.indexOf(fill)).reduce((sum, item) => sum + item.lots, 0)
+        const remainingInFill = Math.max(0, fill.lots - Math.max(0, alreadyRecorded - priorLots))
+        const lotsToRecord = Math.min(unaccountedLots, remainingInFill)
+        if (lotsToRecord > 0) {
+          updated = recordOptionStrategyLegFill(updated, {
+            legId: leg.id,
+            filledLots: lotsToRecord,
+            premiumPaise: fill.premiumPaise,
+            tick: fill.executedAtTick,
+          })
+          unaccountedLots -= lotsToRecord
+        }
+      }
+      const currentLeg = updated.legs.find((item) => item.id === leg.id)!
+      if ((order.status === 'cancelled' || order.status === 'rejected')
+        && currentLeg.status !== 'filled' && currentLeg.status !== 'cancelled' && currentLeg.status !== 'rejected') {
+        updated = markOptionStrategyLegTerminal(updated, {
+          legId: leg.id,
+          status: order.status === 'cancelled' ? 'cancelled' : 'rejected',
+          reason: order.rejectionReason,
+          tick,
+        })
+      }
+    }
+    return updated
+  })
+  return { ...advancedTrading, optionStrategyPlans: plans }
+}
+
+function buildStrategyMarketContexts(
+  game: GameState,
+  history: MarketHistory,
+  tradingAccount: TradingAccount,
+  tick: Tick,
+): StrategyMarketContext[] {
+  return game.quotes.map((quote) => {
+    const candles = history[String(quote.stockId)] ?? []
+    const historicalPrices = candles.map((candle) => Math.round(candle.close * 100))
+    const currentPricePaise = rupeesToPaise(quote.price)
+    const indicators = calculateStrategyIndicators([...historicalPrices, currentPricePaise])
+    const previousIndicators = calculateStrategyIndicators(historicalPrices)
+    const dailyChangeBps = quote.prevClose > 0
+      ? Math.round((quote.price - quote.prevClose) / quote.prevClose * 10_000)
+      : 0
+    return {
+      tick,
+      stockId: quote.stockId,
+      pricePaise: currentPricePaise,
+      dailyChangeBps,
+      indicators,
+      previousIndicators,
+      availableCashPaise: tradingAccount.wallet.cashBalancePaise - tradingAccount.wallet.reservedCashPaise,
+    }
+  })
+}
+
+function processAdvancedStockRules(input: {
+  state: SimulationControllerState
+  game: GameState
+  history: MarketHistory
+  tradingAccount: TradingAccount
+  advancedTrading: AdvancedTradingState
+  tick: Tick
+}): { tradingAccount: TradingAccount; advancedTrading: AdvancedTradingState } {
+  let tradingAccount = input.tradingAccount
+  let advancedTrading = input.advancedTrading
+  const contexts = buildStrategyMarketContexts(input.game, input.history, tradingAccount, input.tick)
+  const contextByStock = new Map(contexts.map((context) => [String(context.stockId), context]))
+
+  const automationResult = evaluateAdvancedAutomation({
+    conditionalEntries: advancedTrading.conditionalEntryRules,
+    scheduledExits: advancedTrading.scheduledExitRules,
+    contexts,
+    tick: input.tick,
+  })
+  advancedTrading = {
+    ...advancedTrading,
+    conditionalEntryRules: automationResult.conditionalEntries,
+    scheduledExitRules: automationResult.scheduledExits,
+  }
+
+  const submitAutomatedOrder = (
+    strategyId: string,
+    stockId: StockId,
+    side: 'buy' | 'sell',
+    quantity: number,
+    suffix: string,
+  ) => {
+    const orderId = `AUTO:${strategyId}:${input.tick}:${suffix}`
+    try {
+      const next = placeControllerOrder(
+        { ...input.state, game: input.game, history: input.history, tradingAccount, advancedTrading },
+        { stockId, side, type: 'market', quantity },
+        orderId,
+      )
+      tradingAccount = next.tradingAccount
+      advancedTrading = {
+        ...advancedTrading,
+        monitorEvents: appendStrategyMonitorEvent(advancedTrading.monitorEvents, {
+          id: `${orderId}:submitted`,
+          strategyId,
+          tick: input.tick,
+          type: 'order-submitted',
+          orderId,
+          message: `${side.toUpperCase()} ${quantity} shares submitted`,
+        }),
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Automated order rejected'
+      const riskBlocked = message.startsWith('Risk controls blocked')
+      advancedTrading = {
+        ...advancedTrading,
+        monitorEvents: appendStrategyMonitorEvent(advancedTrading.monitorEvents, {
+          id: `${orderId}:${riskBlocked ? 'risk' : 'rejected'}`,
+          strategyId,
+          tick: input.tick,
+          type: riskBlocked ? 'risk-blocked' : 'rejected',
+          orderId,
+          message,
+        }),
+      }
+    }
+  }
+
+  for (const signal of automationResult.triggeredEntries) {
+    const context = contextByStock.get(String(signal.stockId))
+    if (!context) continue
+    advancedTrading = {
+      ...advancedTrading,
+      monitorEvents: appendStrategyMonitorEvent(advancedTrading.monitorEvents, {
+        id: `${signal.id}:triggered`,
+        strategyId: signal.id,
+        tick: input.tick,
+        type: 'triggered',
+        message: `Conditional ${signal.side.toUpperCase()} entry triggered at ${signal.triggeredPricePaise} paise`,
+      }),
+    }
+    submitAutomatedOrder(signal.id, signal.stockId, signal.side, signal.quantity, 'entry')
+  }
+
+  for (const signal of automationResult.triggeredExits) {
+    advancedTrading = {
+      ...advancedTrading,
+      monitorEvents: appendStrategyMonitorEvent(advancedTrading.monitorEvents, {
+        id: `${signal.id}:triggered`,
+        strategyId: signal.id,
+        tick: input.tick,
+        type: 'triggered',
+        message: `Scheduled exit triggered`,
+      }),
+    }
+    submitAutomatedOrder(signal.id, signal.stockId, 'sell', signal.quantity, 'exit')
+  }
+
+  for (const strategy of advancedTrading.strategies) {
+    const context = contextByStock.get(String(strategy.stockId))
+    if (!context) continue
+    const signal = evaluateStrategy(strategy, context)
+    if (!signal) continue
+    advancedTrading = {
+      ...advancedTrading,
+      strategies: advancedTrading.strategies.map((item) => item.id === strategy.id
+        ? { ...item, lastTriggeredAt: input.tick }
+        : item),
+      monitorEvents: appendStrategyMonitorEvent(advancedTrading.monitorEvents, {
+        id: `${strategy.id}:${input.tick}:triggered`,
+        strategyId: strategy.id,
+        tick: input.tick,
+        type: 'triggered',
+        notionalPaise: signal.notionalPaise,
+        message: `${signal.side.toUpperCase()} strategy signal at ${signal.referencePricePaise} paise`,
+      }),
+    }
+    submitAutomatedOrder(strategy.id, signal.stockId, signal.side, signal.quantity, 'strategy')
+  }
+
+  const riskContext = getControllerRiskContext(
+    { ...input.state, game: input.game, tradingAccount, advancedTrading },
+    0,
+  )
+  const riskDecision = evaluateRiskControls(advancedTrading.riskConfig, riskContext)
+  advancedTrading = {
+    ...advancedTrading,
+    tradingHalted: riskDecision.halted,
+    haltReasons: riskDecision.halted ? riskDecision.reasons : [],
+  }
+  return { tradingAccount, advancedTrading }
 }
 
 export function playSimulation(state: SimulationControllerState): SimulationControllerState {
@@ -1322,6 +1742,7 @@ export function advanceControllerByMinutes(
   let optionOrders = state.optionOrders
   let reservedOptionCashByOrder = state.reservedOptionCashByOrder
   let reservedOptionMarginByOrder = state.reservedOptionMarginByOrder
+  let advancedTrading = state.advancedTrading ?? createAdvancedTradingState(DEFAULT_RISK_CONTROL_CONFIG, DEFAULT_TRANSACTION_CHARGE_CONFIG)
   const optionsConfig = state.optionsConfig ?? DEFAULT_CONTROLLER_OPTIONS_CONFIG
 
   for (let i = 0; i < minutes; i++) {
@@ -1329,6 +1750,17 @@ export function advanceControllerByMinutes(
     game = advanceGameMinutes(game, 1)
 
     if (marketPhase(processedTick, game.calendarSeed) === 'open') {
+      const advancedResult = processAdvancedStockRules({
+        state: { ...state, game, history, tradingAccount, advancedTrading },
+        game,
+        history,
+        tradingAccount,
+        advancedTrading,
+        tick: processedTick,
+      })
+      tradingAccount = advancedResult.tradingAccount
+      advancedTrading = advancedResult.advancedTrading
+
       const snapshots = game.quotes.map((quote) => ({
         stockId: quote.stockId,
         pricePaise: rupeesToPaise(quote.price),
@@ -1349,12 +1781,43 @@ export function advanceControllerByMinutes(
           depth: generateMarketDepth(game.seed, stock, pricePaise, processedTick),
         }
       })
+      const previousChargeCount = tradingAccount.chargeLedger?.length ?? 0
       const executionResult = processTradingOrders(
         tradingAccount,
         executionQuotes,
         processedTick,
       )
       tradingAccount = executionResult.account
+      const automatedFillsByOrder = new Map<string, typeof executionResult.fills>()
+      for (const fill of executionResult.fills) {
+        if (!fill.orderId.startsWith('AUTO:')) continue
+        const bucket = automatedFillsByOrder.get(fill.orderId) ?? []
+        bucket.push(fill)
+        automatedFillsByOrder.set(fill.orderId, bucket)
+      }
+      for (const [orderId, fills] of automatedFillsByOrder) {
+        const strategyId = orderId.split(':')[1] ?? 'automation'
+        const order = tradingAccount.orders.find((item) => item.id === orderId)
+        advancedTrading = {
+          ...advancedTrading,
+          monitorEvents: appendStrategyMonitorEvent(advancedTrading.monitorEvents, {
+            id: `${orderId}:execution:${processedTick}`,
+            strategyId,
+            tick: processedTick,
+            type: order?.status === 'filled' ? 'filled' : 'partial-fill',
+            orderId,
+            notionalPaise: fills.reduce((sum, fill) => sum + fill.notionalPaise, 0),
+            message: `${fills.reduce((sum, fill) => sum + fill.quantity, 0)} shares executed`,
+          }),
+        }
+      }
+      const newChargeRecords = (tradingAccount.chargeLedger ?? []).slice(previousChargeCount)
+      if (newChargeRecords.length > 0) {
+        advancedTrading = {
+          ...advancedTrading,
+          chargeLedger: [...advancedTrading.chargeLedger, ...newChargeRecords],
+        }
+      }
     }
 
     if (optionsAccount) {
@@ -1381,6 +1844,7 @@ export function advanceControllerByMinutes(
           game,
           tradingAccount,
           optionsAccount,
+          advancedTrading,
           optionOrders,
           reservedOptionCashByOrder,
           reservedOptionMarginByOrder,
@@ -1390,13 +1854,61 @@ export function advanceControllerByMinutes(
         optionOrders = orderState.optionOrders
         reservedOptionCashByOrder = orderState.reservedOptionCashByOrder
         reservedOptionMarginByOrder = orderState.reservedOptionMarginByOrder
+        advancedTrading = orderState.advancedTrading ?? advancedTrading
+        advancedTrading = reconcileOptionStrategyPlans(advancedTrading, optionOrders, processedTick)
       }
     }
 
     history = recordMarketSnapshot(history, game, processedTick)
+
+    const snapshotState: SimulationControllerState = {
+      ...state, game, history, tradingAccount, optionsAccount, optionOrders,
+      reservedOptionCashByOrder, reservedOptionMarginByOrder, advancedTrading,
+    }
+    const stockMarks = Object.values(tradingAccount.portfolio.holdings).map((holding) => {
+      const quote = game.quotes.find((item) => item.stockId === holding.stockId)
+      if (!quote) throw new Error(`Missing quote for held stock ${String(holding.stockId)}`)
+      return {
+        stockId: holding.stockId,
+        quantity: holding.quantity,
+        averageCostPaise: Math.round(holding.totalCostPaise / holding.quantity),
+        markPricePaise: rupeesToPaise(quote.price),
+      }
+    })
+    const optionMarks = (optionsAccount?.optionPositions ?? [])
+      .filter((position) => position.status === 'open')
+      .flatMap((position) => {
+        const mark = getControllerOptionQuote(snapshotState, position.contract)
+        if (mark.status !== 'active') return []
+        const quantity = position.lots * position.contract.lotSize
+        if (!Number.isSafeInteger(quantity)) throw new Error(`Option mark quantity exceeds safe integer limits: ${position.positionId}`)
+        return [{
+          positionId: position.positionId,
+          quantity,
+          averageEntryPremiumPaise: position.averageEntryPremiumPaise ?? 0,
+          markPremiumPaise: mark.premiumPaise,
+          side: position.side,
+        }]
+      })
+    const previousPeak = advancedTrading.equitySnapshots.reduce(
+      (peak, item) => Math.max(peak, item.equityPaise),
+      0,
+    )
+    const equitySnapshot = createEquitySnapshot({
+      tick: processedTick,
+      cashBalancePaise: tradingAccount.wallet.cashBalancePaise,
+      stockMarks,
+      optionMarks,
+      realisedPnlPaise: tradingAccount.portfolio.realisedPnlPaise + (optionsAccount?.optionRealisedPnlPaise ?? 0),
+      previousPeakEquityPaise: previousPeak > 0 ? previousPeak : undefined,
+    })
+    advancedTrading = {
+      ...advancedTrading,
+      equitySnapshots: appendEquitySnapshot(advancedTrading.equitySnapshots, equitySnapshot),
+    }
   }
 
-  return { ...state, game, history, tradingAccount, optionsAccount, optionOrders, reservedOptionCashByOrder, reservedOptionMarginByOrder }
+  return { ...state, game, history, tradingAccount, optionsAccount, optionOrders, reservedOptionCashByOrder, reservedOptionMarginByOrder, advancedTrading }
 }
 
 export function advanceSimulationFrame(state: SimulationControllerState): SimulationControllerState {

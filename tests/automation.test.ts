@@ -300,6 +300,45 @@ describe('automation engine', () => {
     ).toThrow(RangeError)
   })
 
+
+  it('rejects malformed restored rules before adding or processing them', () => {
+    const valid = createStopLossRule('sl-valid', 1, 5, 9_000, 100)
+    const malformed = { ...valid, quantity: 0 }
+
+    expect(() => addAutomationRule([], malformed)).toThrow(/Quantity/)
+    expect(() => processAutomationRules([malformed], [])).toThrow(/Quantity/)
+  })
+
+  it('rejects duplicate rule IDs in a restored automation book', () => {
+    const rule = createStopLossRule('sl-duplicate', 1, 5, 9_000, 100)
+
+    expect(() => processAutomationRules([rule, rule], [])).toThrow(/already exists/)
+  })
+
+  it('rejects duplicate or invalid market snapshots instead of silently choosing one', () => {
+    const rule = createStopLossRule('sl-snapshot', 1, 5, 9_000, 100)
+
+    expect(() => processAutomationRules([rule], [
+      { stockId: 1, pricePaise: 8_000, tick: 101 },
+      { stockId: 1, pricePaise: 9_000, tick: 101 },
+    ])).toThrow(/Duplicate market snapshot/)
+
+    expect(() => processAutomationRules([rule], [
+      { stockId: 1, pricePaise: 0, tick: 101 },
+    ])).toThrow(/Market price/)
+  })
+
+  it('rejects an OCO book with a missing paired rule', () => {
+    const stopLoss = createStopLossRule('sl-orphan', 1, 5, 9_000, 100)
+    const takeProfit = createTakeProfitRule('tp-orphan', 1, 5, 12_000, 100)
+    const paired = [
+      { ...stopLoss, ocoGroupId: 'oco-orphan' },
+      { ...takeProfit, ocoGroupId: 'oco-orphan' },
+    ]
+
+    expect(() => processAutomationRules([paired[0]], [])).toThrow(/exactly two rules/)
+  })
+
   it('does not mutate the original rule book', () => {
     const rule = createStopLossRule(
       'sl-12', 1, 5, 9_000, 100,

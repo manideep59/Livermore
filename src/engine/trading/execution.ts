@@ -8,6 +8,12 @@ import type {
   PriceSnapshot,
 } from './orders'
 import {
+  calculateTransactionCharges,
+  applyTransactionCharges,
+  type TransactionChargeConfig,
+  type TransactionChargeRecord,
+} from './charges'
+import {
   getAvailableCash,
   reserveCash,
   releaseReservedCash,
@@ -56,6 +62,9 @@ export interface TradingAccount {
   reservedSharesByOcoGroup: Record<string, number>
   ledger: TradeFill[]
   settledOrderIds: string[]
+  chargeConfig?: TransactionChargeConfig
+  chargeLedger?: TransactionChargeRecord[]
+  reservedChargesByOrder?: Record<string, number>
 }
 
 export interface ExecutionResult {
@@ -98,6 +107,8 @@ export function createTradingAccount(
     reservedSharesByOcoGroup: {},
     ledger: [],
     settledOrderIds: [],
+    chargeLedger: [],
+    reservedChargesByOrder: {},
   }
 }
 
@@ -371,6 +382,7 @@ export function placeTradingOrder(
   let reservationPricePaise: number | undefined
   const nextReservedCash = { ...account.reservedCashByOrder }
   const nextReservedShares = { ...account.reservedSharesByOrder }
+  const nextReservedCharges = { ...(account.reservedChargesByOrder ?? {}) }
 
   if (request.side === 'buy') {
     reservationPricePaise = request.type === 'limit'
@@ -389,6 +401,18 @@ export function placeTradingOrder(
 
     nextWallet = reserveCash(nextWallet, reservation)
     nextReservedCash[orderId] = reservation
+    if (account.chargeConfig?.enabled) {
+      const estimate = calculateTransactionCharges({
+        instrument: 'equity',
+        side: 'buy',
+        notionalPaise: reservation,
+        config: account.chargeConfig,
+      }).totalPaise + 100
+      if (estimate > 100) {
+        nextWallet = reserveCash(nextWallet, estimate)
+        nextReservedCharges[orderId] = estimate
+      }
+    }
   } else {
     const owned = getOwnedShares(account.portfolio, request.stockId)
     const alreadyReserved = getReservedShares(account, request.stockId)
@@ -424,6 +448,7 @@ export function placeTradingOrder(
     orders: [...account.orders, order],
     reservedCashByOrder: nextReservedCash,
     reservedSharesByOrder: nextReservedShares,
+    reservedChargesByOrder: nextReservedCharges,
   }
 }
 
@@ -444,6 +469,7 @@ export function cancelTradingOrder(
   let nextWallet = account.wallet
   const nextReservedCash = { ...account.reservedCashByOrder }
   const nextReservedShares = { ...account.reservedSharesByOrder }
+  const nextReservedCharges = { ...(account.reservedChargesByOrder ?? {}) }
 
   const reservedCash = nextReservedCash[orderId] ?? 0
 
@@ -453,6 +479,9 @@ export function cancelTradingOrder(
   }
 
   delete nextReservedShares[orderId]
+  const reservedCharges = nextReservedCharges[orderId] ?? 0
+  if (reservedCharges > 0) nextWallet = releaseReservedCash(nextWallet, reservedCharges)
+  delete nextReservedCharges[orderId]
 
   return {
     ...account,
@@ -464,6 +493,7 @@ export function cancelTradingOrder(
     ),
     reservedCashByOrder: nextReservedCash,
     reservedSharesByOrder: nextReservedShares,
+    reservedChargesByOrder: nextReservedCharges,
   }
 }
 
@@ -529,6 +559,7 @@ export function processTradingOrders(
     let working = nextAccount
     const nextReservedCash = { ...working.reservedCashByOrder }
     const nextReservedShares = { ...working.reservedSharesByOrder }
+    const nextReservedCharges = { ...(working.reservedChargesByOrder ?? {}) }
     let nextWallet = working.wallet
     if (order.side === 'buy') {
       nextWallet = spendReservedCash(nextWallet, execution.notionalPaise)
@@ -546,6 +577,26 @@ export function processTradingOrders(
       const remainingReservation = reservedShares - execution.filledQuantity
       if (remainingReservation > 0) nextReservedShares[order.id] = remainingReservation
       else delete nextReservedShares[order.id]
+    }
+
+    const chargeBreakdown = working.chargeConfig?.enabled
+      ? calculateTransactionCharges({ instrument: 'equity', side: order.side, notionalPaise: execution.notionalPaise, config: working.chargeConfig })
+      : null
+    if (chargeBreakdown && chargeBreakdown.totalPaise > 0) {
+      if (order.side === 'buy') {
+        const feeReserve = nextReservedCharges[order.id] ?? 0
+        if (feeReserve < chargeBreakdown.totalPaise) {
+          nextAccount = cancelTradingOrder(nextAccount, order.id)
+          rejectedOrderIds.push(order.id)
+          continue
+        }
+        nextWallet = spendReservedCash(nextWallet, chargeBreakdown.totalPaise)
+        const remainingFeeReserve = feeReserve - chargeBreakdown.totalPaise
+        if (remainingFeeReserve > 0) nextReservedCharges[order.id] = remainingFeeReserve
+        else delete nextReservedCharges[order.id]
+      } else {
+        nextWallet = applyTransactionCharges(nextWallet, chargeBreakdown)
+      }
     }
 
     let nextPortfolio = working.portfolio
@@ -592,6 +643,11 @@ export function processTradingOrders(
       delete nextReservedCash[order.id]
     }
     if (isComplete) delete nextReservedShares[order.id]
+    if (isComplete) {
+      const unusedFeeReserve = nextReservedCharges[order.id] ?? 0
+      if (unusedFeeReserve > 0) nextWallet = releaseReservedCash(nextWallet, unusedFeeReserve)
+      delete nextReservedCharges[order.id]
+    }
 
     nextAccount = {
       ...working,
@@ -608,6 +664,16 @@ export function processTradingOrders(
       } : item),
       reservedCashByOrder: nextReservedCash,
       reservedSharesByOrder: nextReservedShares,
+      reservedChargesByOrder: nextReservedCharges,
+      chargeLedger: chargeBreakdown && chargeBreakdown.totalPaise > 0
+        ? [...(working.chargeLedger ?? []), {
+            id: `${order.id}:charge:${tick}:${((working.chargeLedger ?? []).length + 1)}`,
+            orderId: order.id,
+            fillId: fillRecords[0]?.fillId,
+            tick,
+            breakdown: chargeBreakdown,
+          }]
+        : working.chargeLedger,
       ledger: [...working.ledger, ...fillRecords],
       settledOrderIds: isComplete && !working.settledOrderIds.includes(order.id)
         ? [...working.settledOrderIds, order.id]

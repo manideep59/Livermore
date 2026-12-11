@@ -116,6 +116,104 @@ function stockKey(stockId: StockId): string {
   return String(stockId)
 }
 
+/** Validate rules at the automation-book boundary, including restored data. */
+function validateAutomationRule(rule: AutomationRule): void {
+  if (!rule || typeof rule !== 'object') {
+    throw new TypeError('Automation rule must be an object')
+  }
+
+  validateCreation(rule.id, rule.stockId, rule.quantity, rule.createdAt)
+
+  if (!['active', 'triggered', 'cancelled'].includes(rule.status)) {
+    throw new TypeError(`Invalid automation status: ${String(rule.status)}`)
+  }
+
+  if (rule.ocoGroupId !== undefined) validateId(rule.ocoGroupId)
+
+  switch (rule.type) {
+    case 'stop-loss':
+      validatePrice(rule.triggerPricePaise, 'Stop-loss price')
+      break
+    case 'take-profit':
+      validatePrice(rule.targetPricePaise, 'Target price')
+      break
+    case 'trailing-stop':
+      if (
+        !Number.isSafeInteger(rule.trailingPercentBps) ||
+        rule.trailingPercentBps <= 0 ||
+        rule.trailingPercentBps >= 10_000
+      ) {
+        throw new RangeError('Trailing percentage must be between 1 and 9999 basis points')
+      }
+      validatePrice(rule.highestPricePaise, 'Trailing high-water price')
+      validatePrice(rule.stopPricePaise, 'Trailing stop price')
+      if (rule.stopPricePaise > rule.highestPricePaise) {
+        throw new RangeError('Trailing stop price cannot exceed its high-water price')
+      }
+      break
+    default:
+      throw new TypeError(`Unsupported automation rule type: ${String((rule as { type?: unknown }).type)}`)
+  }
+
+  const hasTriggeredAt = rule.triggeredAt !== undefined
+  const hasTriggeredPrice = rule.triggeredPricePaise !== undefined
+  if (rule.status === 'triggered') {
+    if (rule.triggeredAt === undefined || rule.triggeredPricePaise === undefined) {
+      throw new Error('Triggered automation rules require trigger metadata')
+    }
+    if (!Number.isSafeInteger(rule.triggeredAt)) {
+      throw new TypeError('Automation trigger tick must be a safe integer')
+    }
+    validatePrice(rule.triggeredPricePaise, 'Triggered market price')
+    if (rule.triggeredAt < rule.createdAt) {
+      throw new RangeError('Automation cannot trigger before its creation tick')
+    }
+  } else if (hasTriggeredAt || hasTriggeredPrice) {
+    throw new Error('Only triggered automation rules may contain trigger metadata')
+  }
+}
+
+/** Validate uniqueness and OCO-pair structure before processing a rule book. */
+function validateAutomationBook(rules: AutomationRule[]): void {
+  const ids = new Set<string>()
+  const groups = new Map<string, AutomationRule[]>()
+
+  for (const rule of rules) {
+    validateAutomationRule(rule)
+    if (ids.has(rule.id)) {
+      throw new Error(`Automation rule ID already exists: ${rule.id}`)
+    }
+    ids.add(rule.id)
+    if (rule.ocoGroupId) {
+      const group = groups.get(rule.ocoGroupId) ?? []
+      group.push(rule)
+      groups.set(rule.ocoGroupId, group)
+    }
+  }
+
+  for (const [groupId, group] of groups) {
+    if (group.length !== 2) {
+      throw new Error(`OCO group ${groupId} must contain exactly two rules`)
+    }
+    const stopLoss = group.find((rule) => rule.type === 'stop-loss')
+    const takeProfit = group.find((rule) => rule.type === 'take-profit')
+    if (!stopLoss || !takeProfit) {
+      throw new Error(`OCO group ${groupId} must contain one stop-loss and one take-profit`)
+    }
+    if (stopLoss.stockId !== takeProfit.stockId || stopLoss.quantity !== takeProfit.quantity) {
+      throw new Error(`OCO group ${groupId} must protect the same stock and quantity`)
+    }
+    const validStatuses =
+      (stopLoss.status === 'active' && takeProfit.status === 'active') ||
+      (stopLoss.status === 'triggered' && takeProfit.status === 'cancelled') ||
+      (takeProfit.status === 'triggered' && stopLoss.status === 'cancelled') ||
+      (stopLoss.status === 'cancelled' && takeProfit.status === 'cancelled')
+    if (!validStatuses) {
+      throw new Error(`OCO group ${groupId} has an inconsistent rule status`)
+    }
+  }
+}
+
 export function createStopLossRule(
   id: string,
   stockId: StockId,
@@ -207,6 +305,8 @@ export function addAutomationRule(
   rules: AutomationRule[],
   rule: AutomationRule,
 ): AutomationRule[] {
+  validateAutomationBook(rules)
+  validateAutomationRule(rule)
   validateUniqueId(rules, rule.id)
   return [...rules, rule]
 }
@@ -328,12 +428,21 @@ export function processAutomationRules(
   rules: AutomationRule[],
   snapshots: PriceSnapshot[],
 ): AutomationProcessingResult {
-  const quoteMap = new Map(
-    snapshots.map((snapshot) => [
-      stockKey(snapshot.stockId),
-      snapshot,
-    ]),
-  )
+  validateAutomationBook(rules)
+
+  const quoteMap = new Map<string, PriceSnapshot>()
+  for (const snapshot of snapshots) {
+    validateStockId(snapshot.stockId)
+    validatePrice(snapshot.pricePaise, 'Market price')
+    if (!Number.isSafeInteger(snapshot.tick)) {
+      throw new TypeError('Market snapshot tick must be a safe integer')
+    }
+    const key = stockKey(snapshot.stockId)
+    if (quoteMap.has(key)) {
+      throw new Error(`Duplicate market snapshot for stock: ${key}`)
+    }
+    quoteMap.set(key, snapshot)
+  }
 
   const triggers: AutomationTrigger[] = []
   const triggeredOcoWinners = new Map<string, string>()
