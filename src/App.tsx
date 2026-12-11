@@ -6,19 +6,21 @@ import { WorkspacePage } from './pages/WorkspacePage'
 import { useSimulationStore } from './features/simulation/simulationStore'
 import { useDashboardStore, type ChartPanelConfig } from './features/dashboard/dashboardStore'
 import { ChartPanel } from './components/dashboard/ChartPanel'
+import { AccountGate } from './components/account/AccountGate'
 
 export default function App() {
+  return <AccountGate><LivermoreWorkspace /></AccountGate>
+}
+
+function LivermoreWorkspace() {
   const activeWorkspace = useDashboardStore((state) => state.activeWorkspace)
   const setActiveWorkspace = useDashboardStore((state) => state.setActiveWorkspace)
-  const initialize = useSimulationStore((state) => state.initialize)
   const controller = useSimulationStore((state) => state.controller)
   const controllerState = controller
   const advance = useSimulationStore((state) => state.advance)
   const [expandedChart, setExpandedChart] = useState<ChartPanelConfig | null>(null)
   const updateChartPanel = useDashboardStore((state) => state.updateChartPanel)
   const [commandOpen, setCommandOpen] = useState(false)
-
-  useEffect(() => { initialize() }, [initialize])
 
   useEffect(() => {
     if (!controller?.isPlaying) return

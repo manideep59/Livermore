@@ -252,3 +252,34 @@ Code-split heavier workspaces and charting features to reduce the main JavaScrip
 Step 10.10 final acceptance: run the complete Windows test suite, lint and production build; then manually verify strategy creation/edit/pause, conditional-entry and scheduled-exit cancellation, multi-leg submission/recovery, fee reservation/deduction, options risk exposure and save/restore.
 Complete user authentication and multiple independent game profiles (Step 10.11).
 Extend the synthetic depth model with participant types, hidden liquidity and queue depletion/replenishment if later simulation requirements justify the added complexity.
+---
+Step 10.11 — Accounts and independent game profiles
+Included in this increment (10.11.1–10.11.6)
+Supabase Auth registration, password login, logout, email confirmation and password recovery.
+Account metadata table with row-level security, created by a Supabase Auth trigger.
+Multiple independent game profiles per authenticated account.
+Existing investor levels and starting capital tiers are reused without changing their values.
+Each game profile receives its own deterministic seed, wallet, portfolio, stock/options positions, orders, strategies, economic state and save snapshot.
+Local IndexedDB saves are scoped by authenticated owner ID and game profile ID.
+Debounced profile autosave and save-before-switch/sign-out.
+Each legacy IndexedDB save slot is retained as its own profile under a reserved local legacy owner; saves are not silently assigned to a newly signed-in account.
+Supabase setup
+Create a Supabase project.
+In the Supabase SQL editor, run `supabase/migrations/202612110001_account_profiles.sql`.
+Copy `.env.example` to `.env.local`.
+Set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` to the project URL and publishable/anon key.
+In Supabase Authentication settings, configure the site URL and redirect URLs for your local and production app origins.
+Run `npm install` to install the Supabase JavaScript client and update `package-lock.json`.
+Restart the Vite development server.
+Never put a Supabase service-role key in a `VITE_` variable or browser code.
+Persistence boundary
+10.11.1–10.11.6 introduce authentication and profile-scoped local persistence. Simulation snapshots remain in IndexedDB. Cross-device cloud backup and synchronization are deliberately deferred to 10.11.7. Importing old local save slots into a signed-in account is deferred to 10.11.8; the database upgrade preserves those saves without silently changing ownership.
+Verification
+Run:
+```powershell
+npx tsc -p tsconfig.app.json --noEmit
+npm test
+npm run lint
+npm run build
+```
+The first local run requires `npm install` after adding the Supabase dependency.

@@ -27,6 +27,11 @@ import {
   submitControllerOptionStrategyPlan,
 } from '../../engine/controller'
 import { createInitialGameState } from '../../engine/state'
+import { createWallet } from '../../engine/trading/wallet'
+import { createPortfolio } from '../../engine/trading/portfolio'
+import { createTradingAccount } from '../../engine/trading/execution'
+import { profileStore } from '../../persistence/profileStore'
+import type { GameProfileRecord } from '../../persistence/database'
 import { updateEconomicSettings } from '../../engine/economy/engine'
 import type { EconomicSettings } from '../../engine/economy/types'
 import { createStopLossRule, createTakeProfitRule } from '../../engine/trading/automation'
@@ -42,6 +47,9 @@ import type { TransactionChargeConfig } from '../../engine/trading/charges'
 interface SimulationState {
   controller: SimulationControllerState | null
   initialized: boolean
+  activeProfile: GameProfileRecord | null
+  loadProfile: (profile: GameProfileRecord) => Promise<void>
+  clearActiveProfile: () => void
   initialize: (seed?: string | number) => void
   advance: (minutes?: number) => void
   play: () => void
@@ -73,6 +81,18 @@ interface SimulationState {
 export const useSimulationStore = create<SimulationState>((set, get) => ({
   controller: null,
   initialized: false,
+  activeProfile: null,
+  loadProfile: async (profile) => {
+    const restored = await profileStore.loadController(profile.ownerId, profile.id)
+    const controller = restored ?? enableControllerOptions(createSimulationController(
+      createInitialGameState(profile.seed, { stockCount: 60 }),
+      undefined,
+      createTradingAccount(createWallet(profile.investorLevel), createPortfolio()),
+    ))
+    set({ controller, activeProfile: profile, initialized: true })
+    if (!restored) await profileStore.saveController(profile.ownerId, profile.id, controller)
+  },
+  clearActiveProfile: () => set({ controller: null, activeProfile: null, initialized: false }),
   initialize: (seed = 'livermore-demo-v1') => {
     if (get().initialized) return
     const game = createInitialGameState(seed, { stockCount: 60 })

@@ -80,8 +80,14 @@ export function InteractiveCandlestickChart({ panel, state, onConfigChange }: {
     resize.observe(element)
     return () => {
       resize.disconnect()
+      // The chart owns all series. Clear their references before removing the
+      // chart so a Strict Mode teardown/remount cannot remove stale series
+      // from the newly created chart instance.
+      if (chartRef.current === chart) {
+        seriesRef.current = []
+        chartRef.current = null
+      }
       chart.remove()
-      chartRef.current = null
     }
   }, [])
 
